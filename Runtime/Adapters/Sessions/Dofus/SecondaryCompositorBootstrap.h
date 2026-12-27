@@ -461,6 +461,15 @@ public:
     bool IsSlotMapPassSuspended(std::size_t slot_index) const noexcept {
         return render_arbiter_.IsMapPassSuspended(slot_index);
     }
+    struct MapLoadActivity {
+        std::uint32_t loading_mask = 0u;
+        std::uint32_t suspended_mask = 0u;
+        std::size_t pending = 0u;
+        std::size_t oldest_slot = 0u;
+        std::int32_t oldest_state = -1;
+        std::uint64_t oldest_age_ns = 0u;
+    };
+    MapLoadActivity PollMapLoads(std::uint64_t now_ns) noexcept;
     using TransitionCallback = void (*)(void*, void*, const void*);
     void HandleMapTransition(void* service, void* argument, TransitionCallback original, const void* method_info);
     void HandleCameraServiceCtor(
@@ -837,6 +846,7 @@ private:
         void* closure_after,
         std::int32_t state_after) noexcept;
     bool EvaluateSlotMapPassSuspended(std::size_t slot_index) noexcept;
+    void RefreshMapLoadState(std::size_t slot) noexcept;
     void ReleaseMapLoadOperations(std::size_t slot_index) noexcept;
     void ReleaseDeferredSkins(std::size_t slot_index) noexcept;
     template <class Build>

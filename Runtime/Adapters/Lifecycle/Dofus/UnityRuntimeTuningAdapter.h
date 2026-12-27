@@ -29,36 +29,29 @@ public:
     bool Bind(void* game_assembly_module) noexcept;
     void Reset() noexcept;
 
-    // Refresh the loading budget without overriding the client's texture quality.
-    void Maintain(std::uint64_t now_ns) noexcept;
-
-    // Schedules a delayed close cleanup (UnloadUnusedAssets + GC.Collect(0) + working-set trim).
-    void ScheduleCloseCleanup(std::uint64_t now_ns) noexcept;
-
-    // Evaluates whether a close or periodic unused-asset unload or trim is due.
-    core::rendering::AssetUnloadScheduleAction PollUnloadSchedule(
-        std::uint64_t now_ns, bool busy_loading) noexcept;
-
-    // Executes the scheduled action returned by PollUnloadSchedule.
+    core::rendering::LoadingBudget ReadLoadingBudget() const noexcept;
+    void ApplyLoadingBudget(const core::rendering::LoadingBudget& budget) const noexcept;
     bool ExecuteUnloadAction(core::rendering::AssetUnloadScheduleAction action) noexcept;
 
     const UnityRuntimeTuningStats& Stats() const noexcept { return stats_; }
 
 private:
     using SetStackTraceLogTypeFn = void (*)(std::int32_t log_type, std::int32_t stack_trace_type, const void* method);
-    using SetAsyncUploadTimeSliceFn = void (*)(std::int32_t ms, const void* method);
-    using SetBackgroundLoadingPriorityFn = void (*)(std::int32_t priority, const void* method);
+    friend struct LoadingBudgetProbe;
+    struct SettingBinding {
+        std::int32_t (*read)(const void*) = nullptr;
+        void (*write)(std::int32_t, const void*) = nullptr;
+        bool Ready() const noexcept { return read && write; }
+    };
     using UnloadUnusedAssetsFn = void* (*)(const void* method);
     using GcCollectFn = void (*)(std::int32_t generation, const void* method);
 
     SetStackTraceLogTypeFn set_stack_trace_log_type_ = nullptr;
-    SetAsyncUploadTimeSliceFn set_async_upload_time_slice_ = nullptr;
-    SetBackgroundLoadingPriorityFn set_background_loading_priority_ = nullptr;
+    SettingBinding upload_slice_{};
+    SettingBinding loading_priority_{};
     UnloadUnusedAssetsFn unload_unused_assets_ = nullptr;
     GcCollectFn gc_collect_ = nullptr;
 
-    std::uint64_t last_loading_budget_ns_ = 0u;
-    core::rendering::AssetUnloadScheduler unload_scheduler_{};
     UnityRuntimeTuningStats stats_{};
 };
 

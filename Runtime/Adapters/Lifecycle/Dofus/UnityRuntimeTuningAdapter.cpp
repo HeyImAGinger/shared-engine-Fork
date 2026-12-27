@@ -51,12 +51,10 @@ bool LoadMethodPointer(const void* method_info, Fn& out) noexcept {
 
 void UnityRuntimeTuningAdapter::Reset() noexcept {
     set_stack_trace_log_type_ = nullptr;
-    set_async_upload_time_slice_ = nullptr;
-    set_background_loading_priority_ = nullptr;
+    upload_slice_ = {};
+    loading_priority_ = {};
     unload_unused_assets_ = nullptr;
     gc_collect_ = nullptr;
-    last_loading_budget_ns_ = 0u;
-    unload_scheduler_.Reset();
     stats_ = {};
 }
 
@@ -100,11 +98,12 @@ bool UnityRuntimeTuningAdapter::Bind(void* game_assembly_module) noexcept {
 
     if (void* app_cls = find_class("UnityEngine", "Application")) {
         LoadMethodPointer(class_get_method(app_cls, "SetStackTraceLogType", 2), set_stack_trace_log_type_);
-        LoadMethodPointer(class_get_method(app_cls, "set_backgroundLoadingPriority", 1),
-                          set_background_loading_priority_);
+        LoadMethodPointer(class_get_method(app_cls, "get_backgroundLoadingPriority", 0), loading_priority_.read);
+        LoadMethodPointer(class_get_method(app_cls, "set_backgroundLoadingPriority", 1), loading_priority_.write);
     }
     if (void* qs_cls = find_class("UnityEngine", "QualitySettings")) {
-        LoadMethodPointer(class_get_method(qs_cls, "set_asyncUploadTimeSlice", 1), set_async_upload_time_slice_);
+        LoadMethodPointer(class_get_method(qs_cls, "get_asyncUploadTimeSlice", 0), upload_slice_.read);
+        LoadMethodPointer(class_get_method(qs_cls, "set_asyncUploadTimeSlice", 1), upload_slice_.write);
     }
     if (void* res_cls = find_class("UnityEngine", "Resources")) {
         LoadMethodPointer(class_get_method(res_cls, "UnloadUnusedAssets", 0), unload_unused_assets_);
@@ -124,8 +123,7 @@ bool UnityRuntimeTuningAdapter::Bind(void* game_assembly_module) noexcept {
         stats_.stack_trace_disabled = true;
     }
 
-    stats_.loading_budget_ready =
-        (set_async_upload_time_slice_ != nullptr || set_background_loading_priority_ != nullptr);
+    stats_.loading_budget_ready = upload_slice_.Ready() || loading_priority_.Ready();
     stats_.unload_assets_ready = (unload_unused_assets_ != nullptr);
 
     return stats_.stack_trace_disabled || stats_.loading_budget_ready || stats_.unload_assets_ready;
@@ -135,31 +133,16 @@ bool UnityRuntimeTuningAdapter::Bind(void* game_assembly_module) noexcept {
 #endif
 }
 
-void UnityRuntimeTuningAdapter::Maintain(std::uint64_t now_ns) noexcept {
-    if (now_ns == 0u) {
-        return;
-    }
-    if (stats_.loading_budget_ready &&
-        (last_loading_budget_ns_ == 0u ||
-         (now_ns >= last_loading_budget_ns_ &&
-          (now_ns - last_loading_budget_ns_) >= core::rendering::kLoadingBudgetMaintainIntervalNs))) {
-        last_loading_budget_ns_ = now_ns;
-        if (set_async_upload_time_slice_ != nullptr) {
-            set_async_upload_time_slice_(core::rendering::kAsyncUploadTimeSliceMs, nullptr);
-        }
-        if (set_background_loading_priority_ != nullptr) {
-            set_background_loading_priority_(core::rendering::kBackgroundLoadingPriorityBelowNormal, nullptr);
-        }
-    }
+core::rendering::LoadingBudget UnityRuntimeTuningAdapter::ReadLoadingBudget() const noexcept {
+    core::rendering::LoadingBudget current{};
+    if (upload_slice_.Ready()) current.upload_ms = upload_slice_.read(nullptr);
+    if (loading_priority_.Ready()) current.priority = loading_priority_.read(nullptr);
+    return current;
 }
 
-void UnityRuntimeTuningAdapter::ScheduleCloseCleanup(std::uint64_t now_ns) noexcept {
-    unload_scheduler_.ScheduleCloseCleanup(now_ns);
-}
-
-core::rendering::AssetUnloadScheduleAction UnityRuntimeTuningAdapter::PollUnloadSchedule(
-    std::uint64_t now_ns, bool busy_loading) noexcept {
-    return unload_scheduler_.Poll(now_ns, busy_loading);
+void UnityRuntimeTuningAdapter::ApplyLoadingBudget(const core::rendering::LoadingBudget& budget) const noexcept {
+    if (budget.upload_ms && upload_slice_.Ready()) upload_slice_.write(*budget.upload_ms, nullptr);
+    if (budget.priority && loading_priority_.Ready()) loading_priority_.write(*budget.priority, nullptr);
 }
 
 bool UnityRuntimeTuningAdapter::ExecuteUnloadAction(

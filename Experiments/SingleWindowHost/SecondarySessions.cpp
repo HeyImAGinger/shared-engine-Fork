@@ -413,7 +413,7 @@ void SingleWindowLiveHost::TeardownSecondarySlot(std::size_t slot_index) {
         slot.teardown_status = projection_backend_->BeginDestroyIsolatedSessionView(slot.unity_view);
     }
     if (had_active_slot) {
-        perf_.runtime_tuning.ScheduleCloseCleanup(perf_.prev_frame_ts_ns);
+        perf_.maintenance.ScheduleCloseCleanup(perf_.prev_frame_ts_ns);
     }
     if (zaap_backend_ && slot.zaap_link.IsAllocated()) {
         zaap_backend_->CloseSecondaryLink(slot.zaap_link);

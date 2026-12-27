@@ -48,6 +48,13 @@ def run_fixture(files: Dict[str, str], expected_code: str | None, label: str) ->
 
 
 def run_boundary_fixtures() -> None:
+    for path, code in (
+        ("Runtime/Adapters/Lifecycle/Example/Tuning.cpp", "set_slice(kAsyncUploadTimeSliceMs);"),
+        ("Experiments/SingleWindowHost/Frame.cpp", "AssetUnloadScheduler scheduler;"),
+    ):
+        run_fixture({path: code}, "LOADING_POLICY_OUTSIDE_CORE", path)
+    run_fixture({"Runtime/Core/Rendering/Policy.h": "class AssetUnloadScheduler {};"},
+                None, "portable_loading_policy")
     run_fixture(
         {"Runtime/Core/Sessions/Consumer.cpp": '#include "../Events/Event.h"\n#include <vector>\n',
          "Runtime/Core/Events/Event.h": "#pragma once\n"},

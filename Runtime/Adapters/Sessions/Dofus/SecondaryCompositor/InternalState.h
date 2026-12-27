@@ -58,6 +58,8 @@ struct StateMachineHookSlot {
 struct TrackedMapLoadOperation {
     std::uintptr_t weak_closure = 0u;
     std::uint64_t generation = 0u;
+    std::int32_t await_state = -1;
+    std::uint64_t first_observed_ns = 0u;
 };
 
 struct OptionEntry {

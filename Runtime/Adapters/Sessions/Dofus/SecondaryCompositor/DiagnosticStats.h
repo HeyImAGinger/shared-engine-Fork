@@ -127,6 +127,7 @@ struct ContextSwitchProfileStats {
 };
 
 struct RenderArbiterStats {
+    std::uint64_t map_step_exceptions = 0;
     std::uint64_t map_pass_changes = 0;
     std::uint64_t map_pass_lookups = 0;
     std::uint64_t map_pass_unavailable = 0;

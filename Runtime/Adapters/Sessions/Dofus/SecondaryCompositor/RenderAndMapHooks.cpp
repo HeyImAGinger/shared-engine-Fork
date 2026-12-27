@@ -247,6 +247,7 @@ void SecondaryCompositorBootstrap::UpdatePreLoadMapOperation(
             }
             if (current == closure_after) {
                 already_tracked = true;
+                entry.await_state = state_after;
             }
             if (write != read) {
                 ops[write] = entry;
@@ -256,14 +257,47 @@ void SecondaryCompositorBootstrap::UpdatePreLoadMapOperation(
         ops.resize(write);
         if (!already_tracked) {
             if (const std::uintptr_t weak = AllocCallbackTrackingHandle(closure_after); weak != 0u) {
-                ops.push_back({weak, expected_gen});
+                ops.push_back({weak, expected_gen, state_after, 0u});
             }
         }
     }
 
-    render_arbiter_.SetMapLoadActive(slot_index, !ops.empty());
-    render_arbiter_.SetMapPassSuspended(slot_index, EvaluateSlotMapPassSuspended(slot_index));
+    RefreshMapLoadState(slot_index);
     ReconcileTargetFrameRate();
+}
+
+void SecondaryCompositorBootstrap::RefreshMapLoadState(std::size_t slot) noexcept {
+    // Evaluating the closure can retire the last weak reference, including on hidden tabs.
+    const bool suspended = EvaluateSlotMapPassSuspended(slot);
+    render_arbiter_.SetMapLoadActive(slot, !map_load_operations_[slot].empty());
+    render_arbiter_.SetMapPassSuspended(slot, suspended);
+}
+
+SecondaryCompositorBootstrap::MapLoadActivity
+SecondaryCompositorBootstrap::PollMapLoads(std::uint64_t now_ns) noexcept {
+    MapLoadActivity result{};
+    if (!resolved_ || !IsCurrentThreadMain() || !render_arbiter_.AnyMapLoadActive()) return result;
+    for (std::size_t slot = 0; slot < kMaxSlots; ++slot) {
+        auto& ops = map_load_operations_[slot];
+        if (ops.empty()) continue;
+        // A hidden camera may never get another rendering callback. Retire dead
+        // operations here too so they cannot block shared maintenance indefinitely.
+        RefreshMapLoadState(slot);
+        if (ops.empty()) continue;
+        result.loading_mask |= 1u << slot;
+        if (IsSlotMapPassSuspended(slot)) result.suspended_mask |= 1u << slot;
+        for (auto& op : ops) {
+            if (!op.first_observed_ns || now_ns < op.first_observed_ns) op.first_observed_ns = now_ns;
+            const auto age = now_ns - op.first_observed_ns;
+            if (result.pending == 0u || age > result.oldest_age_ns) {
+                result.oldest_age_ns = age;
+                result.oldest_slot = slot;
+                result.oldest_state = op.await_state;
+            }
+            ++result.pending;
+        }
+    }
+    return result;
 }
 
 bool SecondaryCompositorBootstrap::EvaluateSlotMapPassSuspended(std::size_t slot_index) noexcept {
@@ -311,7 +345,7 @@ void SecondaryCompositorBootstrap::ObservePreLoadMapStep(
     ServiceCallback step,
     const void* method_info) {
     if (!resolved_ || !IsCurrentThreadMain() || !bindings_.preload_map_tracker.Complete() ||
-        state_machine == nullptr) {
+        state_machine == nullptr || slot_index >= kMaxSlots) {
         if (step != nullptr) {
             step(state_machine, method_info);
         }
@@ -329,11 +363,14 @@ void SecondaryCompositorBootstrap::ObservePreLoadMapStep(
         ~PreLoadDepthGuard() noexcept { --depth; }
     };
 
+    // MoveNext can synchronously tear down the original owner and reuse its slot.
+    // Validate before reading the retired machine on both normal and exceptional exits.
+    const auto owner = EncodeContextToken(slot_index, slots_[slot_index].generation);
     void* closure_before = ReadPreLoadMapClosure(state_machine);
-    auto finalize = [&]() noexcept {
-        const std::int32_t state_after = ReadPreLoadMapState(state_machine);
-        void* closure_after = ReadPreLoadMapClosure(state_machine);
-        UpdatePreLoadMapOperation(slot_index, closure_before, closure_after, state_after);
+    auto finish = [&](bool failed) noexcept {
+        if (!IsContextTokenValid(owner)) return;
+        UpdatePreLoadMapOperation(slot_index, closure_before, ReadPreLoadMapClosure(state_machine),
+                                  failed ? -2 : ReadPreLoadMapState(state_machine));
     };
     try {
         PreLoadDepthGuard depth_guard(preload_map_call_depth_);
@@ -341,10 +378,13 @@ void SecondaryCompositorBootstrap::ObservePreLoadMapStep(
             step(state_machine, method_info);
         }
     } catch (...) {
-        finalize();
+        // An escaping exception terminates MoveNext even when its generated epilogue
+        // never cleared the previous await state. Preserve all sibling operations.
+        finish(true);
+        ++render_arbiter_stats_.map_step_exceptions;
         throw;
     }
-    finalize();
+    finish(false);
 }
 
 void SecondaryCompositorBootstrap::HandleApplicationSetTargetFrameRate(
@@ -503,8 +543,7 @@ void SecondaryCompositorBootstrap::ReconcileMapPassForCamera(void* camera) noexc
         ++context_switch_profile_.active_scene_syncs;
     }
     if (bindings_.preload_map_tracker.Complete()) {
-        render_arbiter_.SetMapLoadActive(slot, !map_load_operations_[slot].empty());
-        render_arbiter_.SetMapPassSuspended(slot, EvaluateSlotMapPassSuspended(slot));
+        RefreshMapLoadState(slot);
     }
     ReconcileTargetFrameRate();
     void* pass = ResolveLiveMapRenderFeature();

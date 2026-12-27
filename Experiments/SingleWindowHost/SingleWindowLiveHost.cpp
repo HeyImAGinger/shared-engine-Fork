@@ -965,6 +965,8 @@ void SingleWindowLiveHost::CompleteShutdownAfterClientQuit() {
     LogShutdownMemorySummary();
     perf_.ui_memory_cleanup.Reset();
     perf_.runtime_tuning.Reset();
+    perf_.maintenance = {};
+    perf_.last_map_stall_ns = 0u;
     perf_.unity_mem_probe.Release();
     LogLine("host=shutdown_complete");
 }

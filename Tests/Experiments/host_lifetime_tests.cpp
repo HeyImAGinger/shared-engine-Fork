@@ -102,6 +102,25 @@ struct AnimatorWorkerLifetimeProbe {
 }  // namespace single_window::adapters::sessions::dofus
 #endif
 
+namespace single_window::adapters::lifecycle::dofus {
+struct LoadingBudgetProbe {
+    static inline std::int32_t slice = 0;
+    static inline std::int32_t priority = 0;
+    static inline int unloads = 0;
+    static void Bind(UnityRuntimeTuningAdapter& adapter) {
+        slice = 6;
+        priority = 2;
+        unloads = 0;
+        adapter.upload_slice_.read = [](const void*) { return slice; };
+        adapter.upload_slice_.write = [](std::int32_t v, const void*) { slice = v; };
+        adapter.loading_priority_.read = [](const void*) { return priority; };
+        adapter.loading_priority_.write = [](std::int32_t v, const void*) { priority = v; };
+        adapter.stats_.loading_budget_ready = true;
+        adapter.unload_unused_assets_ = [](const void*) -> void* { ++unloads; return nullptr; };
+    }
+};
+}  // namespace single_window::adapters::lifecycle::dofus
+
 namespace single_window::experiments::host {
 using namespace core::sessions;
 
@@ -1362,6 +1381,50 @@ struct HostLifetimeTest {
         }
     }
 
+    struct PendingLoad {
+        std::int32_t state;
+        void* closure;
+    };
+
+    static void OverlappingMapLoadsDeferMaintenance(SingleWindowLiveHost& host, void* first, void* second) {
+        using Probe = adapters::lifecycle::dofus::LoadingBudgetProbe;
+        constexpr std::uint64_t sec = 1'000'000'000ull;
+        Probe::Bind(host.perf_.runtime_tuning);
+        auto tick = [&](std::uint64_t t) { host.RunPeriodicMaintenance(t * sec, 2u); };
+        auto step = [&](std::size_t slot, PendingLoad& load) {
+            host.secondary_bootstrap_->ObservePreLoadMapStep(
+                slot, &load, [](void*, const void*) {}, nullptr);
+        };
+        tick(1);
+        tick(2);
+        REQUIRE(Probe::slice == 1 && Probe::priority == 1);
+        Probe::priority = 4;  // A newer client write must survive the transition.
+        PendingLoad visible{1, first}, hidden{1, second};
+        step(1u, visible);
+        step(2u, hidden);
+        tick(3);
+        REQUIRE(Probe::slice == 6 && Probe::priority == 4);
+        visible.state = -2;
+        step(1u, visible);
+        tick(8);
+        REQUIRE(host.perf_.last_map_stall_ns == 8u * sec);
+        tick(602);
+        REQUIRE(Probe::unloads == 0 && Probe::slice == 6);
+        REQUIRE(host.perf_.maintenance.LastPurgeNs() == sec);
+        host.perf_.maintenance.ScheduleCloseCleanup(602u * sec);
+        tick(606);
+        REQUIRE(Probe::unloads == 0);
+        hidden.state = -2;
+        step(2u, hidden);
+        tick(607);
+        REQUIRE(Probe::unloads == 1 && Probe::slice == 1);
+        REQUIRE(host.perf_.last_map_stall_ns == 0u);
+        REQUIRE(host.perf_.maintenance.LastPurgeNs() == 607u * sec);
+        tick(608);
+        REQUIRE(Probe::unloads == 1);
+        host.perf_.runtime_tuning.Reset();
+    }
+
     static void TwoPhaseClientQuitKeepsNeutralOptionsGuardArmedAndSavesVisibleSlotLast() {
         using adapters::lifecycle::dofus::Il2CppLifecycleBackend;
         using adapters::lifecycle::dofus::LifecycleTargetSymbols;
@@ -1425,6 +1488,10 @@ struct HostLifetimeTest {
         b.system_object_class = &env.dummy_class_obj;
         b.compositor_bus_field = &env.f_comp_bus;
         b.compositor_running_field = &env.f_comp_running;
+        b.preload_map_tracker.is_valuetype = true;
+        b.preload_map_tracker.unboxed_state_offset = offsetof(PendingLoad, state);
+        b.preload_map_tracker.unboxed_closure_offset = offsetof(PendingLoad, closure);
+        b.preload_map_tracker.closure_suspended_field = &env.f_comp_running;
         b.launcher_service_bus_field = &env.f_comp_bus;
         b.options_bus_field = &env.f_opts_bus;
         b.option_container_fields[0] = &env.f_opts_container;
@@ -1558,6 +1625,7 @@ struct HostLifetimeTest {
         void* comp1 = host.secondary_bootstrap_->InspectSlot(1u).compositor_instance;
         void* comp2 = host.secondary_bootstrap_->InspectSlot(2u).compositor_instance;
         REQUIRE(comp1 != nullptr && comp2 != nullptr);
+        OverlappingMapLoadsDeferMaintenance(host, env.Make(60), env.Make(60));
 
         // Wire two-phase quit callbacks + primary-compositor filter through Il2CppLifecycleBackend.
         // Simulate Unity visiting secondary compositors BEFORE the neutral slot 0 compositor!

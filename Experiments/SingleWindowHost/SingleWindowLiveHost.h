@@ -35,6 +35,7 @@
 #include "Runtime/Bootstrap/Host/HostLifetime.h"
 #include "Runtime/Bootstrap/Presentation/PresentationComposition.h"
 #include "Runtime/Core/Audio/AudioPolicy.h"
+#include "Runtime/Core/Rendering/UnityRuntimeTuningPolicy.h"
 #include "Runtime/Core/Sessions/SessionSlotPolicy.h"
 #include "Runtime/Presentation/Tabs/TabStrip.h"
 #include "Runtime/Presentation/Viewport/SceneSweepSchedule.h"
@@ -57,7 +58,6 @@ public:
     static constexpr std::uint64_t kDisconnectRetryNs = 1'000'000'000ull;
     static constexpr std::uint64_t kDisconnectQuarantineNs = 5'000'000'000ull;
     static constexpr std::uint64_t kPerfHeartbeatIntervalNs = 300'000'000'000ull;
-    static constexpr std::uint64_t kDeferredAssetPurgeIntervalNs = 60'000'000'000ull;
     // Supplied by an accountless entry point. The callback requests a normal
     // application exit on the main thread, never a forced process termination.
     using RequestExit = void (*)() noexcept;
@@ -629,6 +629,7 @@ private:
         adapters::lifecycle::dofus::Il2CppGcProbe gc_probe{};
         adapters::lifecycle::dofus::UnityProfilerMemoryProbe unity_mem_probe{};
         adapters::lifecycle::dofus::UnityRuntimeTuningAdapter runtime_tuning{};
+        core::rendering::RuntimeMaintenancePolicy maintenance{};
         adapters::sessions::dofus::Animator2DPacingAdapter animator_pacing{};
         adapters::sessions::dofus::UiMemoryCleanupAdapter ui_memory_cleanup{};
         bool has_prev_spike_snapshot = false;
@@ -638,7 +639,7 @@ private:
         std::uint64_t max_spike_ns = 0u;
         std::uint64_t host_start_ts_ns = 0u;
         std::uint64_t last_heartbeat_ts_ns = 0u;
-        std::uint64_t last_asset_purge_ts_ns = 0u;
+        std::uint64_t last_map_stall_ns = 0u;
         std::uint64_t heartbeats_logged = 0u;
         void* cached_unity_hwnd = nullptr;
     };

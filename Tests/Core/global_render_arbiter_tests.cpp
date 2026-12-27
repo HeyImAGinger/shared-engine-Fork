@@ -360,6 +360,68 @@ void TestUnityRuntimeTuningAndUnloadScheduler() {
     Expect(!sched.HasPendingCloseCleanup(), "Close cleanup sequence complete");
 }
 
+void TestMapLoadMaintenance() {
+    constexpr std::uint64_t sec = 1'000'000'000ull;
+    using Unload = AssetUnloadScheduleAction;
+    RuntimeMaintenancePolicy startup;
+    Expect(startup.Poll(sec, 1, false).budget == BudgetAction::None,
+           "A load on the first frame keeps the client budget");
+    Expect(startup.Poll(sec + 1, 0, false).budget == BudgetAction::None,
+           "A first-frame load also requires a full idle interval");
+    Expect(startup.Poll(2 * sec, 0, false).budget == BudgetAction::ApplyIdle,
+           "Idle throttle resumes at the interval boundary");
+
+    RuntimeMaintenancePolicy policy;
+    policy.Poll(sec, 0, false);
+    for (std::uint64_t cycle = 0; cycle < 20; ++cycle) {
+        const auto t = (2 + 610 * cycle) * sec;
+        const auto idle = policy.Poll(t, 0, false);
+        Expect(idle.budget == BudgetAction::ApplyIdle, "Idle settings are refreshed");
+        const auto capped = policy.ResolveBudget(idle.budget, {6, 2});
+        Expect(capped.upload_ms == 1 && capped.priority == 1, "Both settings are capped");
+        const auto loading = policy.Poll(t + sec, 2, false);
+        const auto released = policy.ResolveBudget(loading.budget, {1, 4});
+        Expect(loading.budget == BudgetAction::Restore && released.upload_ms == 6 &&
+               !released.priority, "Release only the values still owned by this host");
+        policy.ScheduleCloseCleanup(t + 2 * sec);
+        const auto hidden = policy.Poll(t + 600 * sec, 1, false);
+        Expect(hidden.budget == BudgetAction::None && hidden.unload == Unload::None &&
+               hidden.purge == AssetPurge::None, "A hidden load defers all shared cleanup");
+        const auto close = policy.Poll(t + 600 * sec + 1, 0, false);
+        Expect(close.budget == BudgetAction::None && close.unload == Unload::RunCloseUnload &&
+               close.purge == AssetPurge::Immediate, "One close sweep serves both deadlines");
+        Expect(close.SweepSprites(0) && !hidden.SweepSprites(2),
+               "The last close still sweeps sprites, pending maps do not");
+        const auto repeated = policy.Poll(t + 600 * sec + 2, 0, false);
+        Expect(repeated.purge == AssetPurge::None && repeated.unload == Unload::None,
+               "The elapsed periodic deadline does not issue another sweep");
+        Expect(policy.Poll(t + 604 * sec, 1, false).unload == Unload::None,
+               "A new load also holds a due trim");
+        Expect(policy.Poll(t + 605 * sec, 0, false).unload == Unload::RunCloseWorkingSetTrim,
+               "Post-close trim runs once after loading");
+    }
+
+    RuntimeMaintenancePolicy periodic;
+    periodic.Poll(sec, 0, false);
+    periodic.Poll(2 * sec, 0, false);
+    const auto assets = periodic.Poll(61 * sec, 0, false);
+    Expect(!assets.SweepSprites(0) && assets.SweepSprites(1), "Routine sweeps require a live account");
+    Expect(periodic.Poll(602 * sec, 1, false).unload == Unload::None,
+           "Active maps defer the periodic unload");
+    Expect(periodic.Poll(603 * sec, 0, true).unload == Unload::None,
+           "Booting still defers a periodic unload after a map completes");
+    Expect(periodic.Poll(618 * sec, 0, false).unload == Unload::RunPeriodicUnload,
+           "The deferred unload resumes after the startup grace period");
+
+    RuntimeMaintenancePolicy partial;
+    const auto writes = partial.ResolveBudget(BudgetAction::ApplyIdle, {std::nullopt, 0});
+    Expect(!writes.upload_ms && writes.priority == 1, "Missing bindings remain untouched");
+    const auto restore = partial.ResolveBudget(BudgetAction::Restore, {std::nullopt, 1});
+    Expect(!restore.upload_ms && restore.priority == 0, "Zero is a valid saved priority");
+    Expect(!partial.ResolveBudget(BudgetAction::Restore, {1, 1}).priority,
+           "A restored setting cannot be replayed into another session");
+}
+
 void TestAnimatorPacingAndWorkerScaling() {
     // Hidden tab looping decorative animator is held right below step threshold.
     Animator2DPacingInput hidden{};
@@ -476,6 +538,7 @@ int main() {
     TestMapEnvironmentArbitration();
     TestTargetFrameRateArbitration();
     TestUnityRuntimeTuningAndUnloadScheduler();
+    TestMapLoadMaintenance();
     TestAnimatorPacingAndWorkerScaling();
     TestSpriteCacheEvictionPolicy();
 

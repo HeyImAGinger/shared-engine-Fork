@@ -97,11 +97,45 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
     if (perf_.host_start_ts_ns == 0u || now_ns < perf_.host_start_ts_ns) {
         perf_.host_start_ts_ns = now_ns;
         perf_.last_heartbeat_ts_ns = now_ns;
-        perf_.last_asset_purge_ts_ns = now_ns;
-        return;
+        perf_.last_map_stall_ns = 0u;
     }
 
-    perf_.runtime_tuning.Maintain(now_ns);
+    using MapLoads = adapters::sessions::dofus::SecondaryCompositorBootstrap::MapLoadActivity;
+    const auto loads = secondary_bootstrap_ ? secondary_bootstrap_->PollMapLoads(now_ns) : MapLoads{};
+    bool starting = false;
+    for (std::size_t i = 1u; i < kMaxSlots; ++i) {
+        const auto phase = slots_[i].phase;
+        if (phase == SlotPhase::ZaapLinking || phase == SlotPhase::TechnicalViewStaged ||
+            phase == SlotPhase::CompositorBooting) {
+            starting = true;
+            break;
+        }
+    }
+    const auto plan = perf_.maintenance.Poll(now_ns, loads.pending, starting);
+    if (plan.budget != core::rendering::BudgetAction::None) {
+        const auto current = perf_.runtime_tuning.ReadLoadingBudget();
+        perf_.runtime_tuning.ApplyLoadingBudget(perf_.maintenance.ResolveBudget(plan.budget, current));
+    }
+    // A render callback can succeed while the map pass is intentionally suspended.
+    // Report the awaiting operation without forcing visibility or timing it out.
+    if (loads.oldest_age_ns >= 5'000'000'000ull) {
+        if (!perf_.last_map_stall_ns || now_ns - perf_.last_map_stall_ns >= 30'000'000'000ull) {
+            perf_.last_map_stall_ns = now_ns;
+            const auto callbacks = secondary_bootstrap_->InspectAsyncCallbacks();
+            LogLine("map_load=delayed uptime_s=" + std::to_string((now_ns - perf_.host_start_ts_ns) / 1'000'000'000ull) +
+                    " pending=" + std::to_string(loads.pending) +
+                    " loading_mask=" + std::to_string(loads.loading_mask) +
+                    " suspended_mask=" + std::to_string(loads.suspended_mask) +
+                    " oldest_slot=" + std::to_string(loads.oldest_slot) +
+                    " await_state=" + std::to_string(loads.oldest_state) +
+                    " age_ms=" + std::to_string(loads.oldest_age_ns / 1'000'000ull) +
+                    " drain_failures=" + std::to_string(callbacks.completion_drain_failures) +
+                    " drain_limits=" + std::to_string(callbacks.reentrant_drain_limit_exceeded));
+        }
+    } else if (perf_.last_map_stall_ns) {
+        perf_.last_map_stall_ns = 0u;
+        LogLine("map_load=delay_cleared pending=" + std::to_string(loads.pending));
+    }
 
     auto collect_active_ui_and_scenes = [&](std::vector<std::uintptr_t>& docs,
                                             std::vector<std::int32_t>& scenes) {
@@ -120,46 +154,21 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
     };
 
     const std::uint64_t now_ms = now_ns / 1'000'000ull;
-    if (now_ns >= perf_.last_asset_purge_ts_ns &&
-        (now_ns - perf_.last_asset_purge_ts_ns) >= kDeferredAssetPurgeIntervalNs) {
-        perf_.last_asset_purge_ts_ns = now_ns;
+    if (plan.purge != core::rendering::AssetPurge::None) {
         if (secondary_bootstrap_ && secondary_bootstrap_->DeferredAnimatedAssetCount() > 0u) {
             (void)secondary_bootstrap_->PurgeIdleDeferredAnimatedAssets();
         }
-        if (live_accounts > 0u && perf_.ui_memory_cleanup.Stats().sprite_cache_ready) {
+        if (plan.SweepSprites(live_accounts) && perf_.ui_memory_cleanup.Stats().sprite_cache_ready) {
             std::vector<std::uintptr_t> docs;
             std::vector<std::int32_t> scenes;
             collect_active_ui_and_scenes(docs, scenes);
-            (void)perf_.ui_memory_cleanup.SweepSpriteCacheIfDue(now_ms, docs, scenes, live_accounts, false);
+            (void)perf_.ui_memory_cleanup.SweepSpriteCacheIfDue(
+                now_ms, docs, scenes, live_accounts, plan.purge == core::rendering::AssetPurge::Immediate);
         }
     }
 
-    bool busy_loading = false;
-    for (std::size_t i = 1u; i < kMaxSlots; ++i) {
-        const auto ph = slots_[i].phase;
-        if (ph == SlotPhase::ZaapLinking || ph == SlotPhase::TechnicalViewStaged ||
-            ph == SlotPhase::CompositorBooting) {
-            busy_loading = true;
-            break;
-        }
-    }
-    const auto unload_action = perf_.runtime_tuning.PollUnloadSchedule(now_ns, busy_loading);
+    const auto unload_action = plan.unload;
     if (unload_action != core::rendering::AssetUnloadScheduleAction::None) {
-        if (unload_action == core::rendering::AssetUnloadScheduleAction::RunCloseUnload ||
-            unload_action == core::rendering::AssetUnloadScheduleAction::RunPeriodicUnload) {
-            if (secondary_bootstrap_ && secondary_bootstrap_->DeferredAnimatedAssetCount() > 0u) {
-                (void)secondary_bootstrap_->PurgeIdleDeferredAnimatedAssets();
-            }
-            if (perf_.ui_memory_cleanup.Stats().sprite_cache_ready) {
-                std::vector<std::uintptr_t> docs;
-                std::vector<std::int32_t> scenes;
-                collect_active_ui_and_scenes(docs, scenes);
-                const bool immediate =
-                    (unload_action == core::rendering::AssetUnloadScheduleAction::RunCloseUnload);
-                (void)perf_.ui_memory_cleanup.SweepSpriteCacheIfDue(
-                    now_ms, docs, scenes, live_accounts, immediate);
-            }
-        }
         if (perf_.runtime_tuning.ExecuteUnloadAction(unload_action)) {
             const char* label =
                 unload_action == core::rendering::AssetUnloadScheduleAction::RunCloseUnload
@@ -296,6 +305,15 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
             to_mb(um.mesh_bytes),
             to_mb(um.audio_used_bytes),
             static_cast<long long>(um.object_count));
+    }
+    if (secondary_bootstrap_) {
+        const auto stats = secondary_bootstrap_->InspectRenderArbiter();
+        const auto used = std::strlen(buf);
+        std::snprintf(buf + used, sizeof(buf) - used,
+                      " map_step_exceptions=%llu map_pass_changes=%llu map_pass_unavailable=%llu",
+                      static_cast<unsigned long long>(stats.map_step_exceptions),
+                      static_cast<unsigned long long>(stats.map_pass_changes),
+                      static_cast<unsigned long long>(stats.map_pass_unavailable));
     }
     LogLine(buf);
 }

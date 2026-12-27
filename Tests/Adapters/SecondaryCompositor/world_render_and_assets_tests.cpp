@@ -482,6 +482,54 @@ void TestWorldCameraEntityPanelAndTitleIsolation() {
         boot.ReconcileMapPassForCamera(second_cam);
         REQUIRE(shared_feature->active);
 
+        // An exception can escape before the state machine clears its await state.
+        // Only the failing operation may be removed, even with its sibling still loading.
+        sm2 = {1, op2_closure};
+        sm2b = {1, op2b_closure};
+        op2_closure->is_running = 1;
+        boot.ObservePreLoadMapStep(2u, &sm2, [](void*, const void*) {}, nullptr);
+        boot.ObservePreLoadMapStep(2u, &sm2b, [](void*, const void*) {}, nullptr);
+        REQUIRE(boot.IsSlotMapPassSuspended(2u));
+        bool preload_escaped = false;
+        try {
+            boot.ObservePreLoadMapStep(
+                2u, &sm2, [](void*, const void*) { throw 43; }, nullptr);
+        } catch (int value) {
+            preload_escaped = value == 43;
+        }
+        REQUIRE(preload_escaped && boot.IsSlotMapPassSuspended(2u));
+        REQUIRE(boot.PollMapLoads(100u).pending == 1u);
+        sm2b.state = -2;
+        boot.ObservePreLoadMapStep(2u, &sm2b, [](void*, const void*) {}, nullptr);
+        boot.ReconcileMapPassForCamera(second_cam);
+        REQUIRE(!boot.IsSlotMapPassSuspended(2u));
+        REQUIRE(shared_feature->active);
+
+        REQUIRE(boot.PollMapLoads(101u).pending == 0u);
+        REQUIRE(boot.InspectRenderArbiter().map_step_exceptions == 2u);
+
+        // A hidden tab has no camera callback to prune a collected closure.
+        sm2 = {3, op2_closure};
+        boot.ObservePreLoadMapStep(2u, &sm2, [](void*, const void*) {}, nullptr);
+        REQUIRE(boot.PollMapLoads(200u).loading_mask == 4u);
+        auto* sibling = env.MakeObj(&env.cls_other, "other_loading_tab");
+        sibling->is_running = 0;
+        FakePreLoadMapSm sm1{2, sibling};
+        boot.ObservePreLoadMapStep(1u, &sm1, [](void*, const void*) {}, nullptr);
+        const auto both = boot.PollMapLoads(300u);
+        REQUIRE(both.pending == 2u && both.loading_mask == 6u && both.suspended_mask == 4u);
+        REQUIRE(both.oldest_age_ns == 100u && both.oldest_slot == 2u && both.oldest_state == 3);
+        for (auto& handle : env.gc_handles) {
+            if (handle.second == op2_closure) handle.second = nullptr;
+        }
+        const auto remaining = boot.PollMapLoads(310u);
+        REQUIRE(remaining.pending == 1u && remaining.loading_mask == 2u);
+        REQUIRE(!boot.IsSlotMapPassSuspended(2u) && remaining.suspended_mask == 0u);
+        REQUIRE(remaining.oldest_slot == 1u && remaining.oldest_age_ns == 10u);
+        sm1.state = -2;
+        boot.ObservePreLoadMapStep(1u, &sm1, [](void*, const void*) {}, nullptr);
+        REQUIRE(boot.PollMapLoads(320u).pending == 0u);
+
         // Auxiliary/unknown camera never mutates the map pass.
         auto* preview_cam = env.MakeObj(&env.cls_other, "preview_camera");
         shared_feature->active = false;
@@ -527,6 +575,48 @@ void TestWorldCameraEntityPanelAndTitleIsolation() {
             shared_feature->active = false;
             boot.ReconcileMapPassForCamera(second_cam);
             REQUIRE(shared_feature->active);
+        }
+
+        // A callback can synchronously close and reopen its own tab. Its old
+        // continuation must never suspend the replacement or retire another owner.
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            const auto before = env.gc_handles.size();
+            const auto callbacks_before = boot.TrackedDelegateCount();
+            const auto tasks_before = boot.TrackedUniTaskCount();
+            const auto prior_context = boot.EnterBusContext(other->bus);
+            REQUIRE(boot.ActiveContextSlot() == 2u);
+            const auto retired_token = boot.CurrentContextToken();
+            boot.LeaveContext(prior_context);
+            auto* retired = env.MakeObj(&env.cls_other, "retired_preload");
+            retired->is_running = 1;
+            FakePreLoadMapSm keep{2, sibling}, old{1, retired};
+            boot.ObservePreLoadMapStep(1u, &keep, [](void*, const void*) {}, nullptr);
+            boot.ObservePreLoadMapStep(2u, &old, [](void*, const void*) {}, nullptr);
+            REQUIRE(boot.PollMapLoads(1000u).loading_mask == 6u);
+            env.next_secondary_bus = other->bus;
+            env.next_secondary_registry = env.MakeObj(&env.cls_other, "replacement_registry");
+            boot.ObservePreLoadMapStep(2u, &old, [](void*, const void* binding) {
+                REQUIRE(s_boot->DestroySecondaryCompositor(2u));
+                REQUIRE(s_boot->SpawnSecondaryCompositor(
+                    2u, *static_cast<const SecondarySlotViewBinding*>(binding)));
+            }, &other_bind);
+            const auto live = boot.PollMapLoads(2000u);
+            REQUIRE(!boot.IsContextTokenValid(retired_token));
+            const auto restored = boot.EnterBusContext(secondary_bus);
+            REQUIRE(boot.ActiveContextSlot() == 1u);
+            boot.LeaveContext(restored);
+            const auto reopened = boot.EnterBusContext(other->bus);
+            REQUIRE(boot.ActiveContextSlot() == 2u);
+            REQUIRE(boot.IsContextTokenValid(boot.CurrentContextToken()));
+            boot.LeaveContext(reopened);
+            REQUIRE(live.pending == 1u && live.loading_mask == 2u && live.suspended_mask == 0u);
+            REQUIRE(live.oldest_slot == 1u && live.oldest_age_ns == 1000u);
+            keep.state = -2;
+            boot.ObservePreLoadMapStep(1u, &keep, [](void*, const void*) {}, nullptr);
+            REQUIRE(boot.PollMapLoads(3000u).pending == 0u);
+            REQUIRE(boot.TrackedDelegateCount() == callbacks_before);
+            REQUIRE(boot.TrackedUniTaskCount() == tasks_before);
+            REQUIRE(env.gc_handles.size() == before);
         }
 
         // Regression (Bug 1): hidden slot map transitions must capture global wind/water/noise

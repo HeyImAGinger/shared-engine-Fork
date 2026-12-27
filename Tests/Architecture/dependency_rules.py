@@ -425,9 +425,20 @@ def check_experiments_compat_boundary(rel_path: Path, raw_text: str) -> List[Vio
 
 
 def check_unity_boundaries(rel_path: Path, raw_text: str) -> List[Violation]:
-    """Keep UnityPlayer internals and client-owned texture quality outside host control."""
+    """Keep loading policy in Core and client-owned texture quality outside host control."""
     violations: List[Violation] = []
     no_comments = LINE_COMMENT_RE.sub("", BLOCK_COMMENT_RE.sub("", raw_text))
+    if rel_path.parts[:2] != ("Runtime", "Core"):
+        for match in re.finditer(
+            r"\b(?:kAsyncUploadTimeSliceMs|kBackgroundLoadingPriorityBelowNormal|"
+            r"kLoadingBudgetMaintainIntervalNs|kDeferredAssetPurgeIntervalNs|AssetUnloadScheduler)\b",
+            strip_comments_and_strings(raw_text),
+        ):
+            violations.append(Violation(
+                code="LOADING_POLICY_OUTSIDE_CORE",
+                path=rel_path.as_posix(),
+                detail=f"Consume the Core maintenance decision instead of '{match.group(0)}'.",
+            ))
     for match in re.finditer(r"\bset_(?:streamingMipmaps\w*|globalTextureMipmapLimit|masterTextureLimit)\b", no_comments):
         violations.append(Violation(
             code="CLIENT_TEXTURE_QUALITY_OVERRIDE",
