@@ -279,6 +279,138 @@ std::wstring ResolveDefaultPipeName() {
 #endif
 }
 
+namespace {
+
+void ScrubString(std::string& s) noexcept {
+    if (s.empty()) return;
+    volatile char* p = s.data();
+    for (std::size_t i = 0u; i < s.size(); ++i) p[i] = '\0';
+    s.clear();
+}
+
+void ScrubWString(std::wstring& s) noexcept {
+    if (s.empty()) return;
+    volatile wchar_t* p = s.data();
+    for (std::size_t i = 0u; i < s.size(); ++i) p[i] = L'\0';
+    s.clear();
+}
+
+bool NarrowAsciiToken(std::wstring_view src, std::string& dst, std::size_t max_len) {
+    if (src.empty() || src.size() > max_len) return false;
+    dst.clear();
+    dst.reserve(src.size());
+    for (wchar_t c : src) {
+        if (c < 0x20 || c >= 0x7F) {
+            ScrubString(dst);
+            return false;
+        }
+        dst.push_back(static_cast<char>(c));
+    }
+    return true;
+}
+
+// Tokenizes a Windows command line (respecting double quotes and escaped quotes)
+// without requiring shell32, and extracts the 5 Zaap CLI flags into slots[].
+unsigned ExtractZaapCliFields(std::wstring_view cmd_line, std::string (&slots)[5]) {
+    constexpr std::wstring_view kFlags[5] = {
+        L"--port", L"--gameName", L"--gameRelease", L"--instanceId", L"--hash"
+    };
+    constexpr std::size_t kMaxLens[5] = {16u, 128u, 128u, 16u, 256u};
+
+    auto next_token = [&](std::size_t& pos, std::wstring& out) -> bool {
+        out.clear();
+        while (pos < cmd_line.size() && (cmd_line[pos] == L' ' || cmd_line[pos] == L'\t')) {
+            ++pos;
+        }
+        if (pos >= cmd_line.size()) return false;
+        bool in_quotes = false;
+        while (pos < cmd_line.size()) {
+            const wchar_t c = cmd_line[pos];
+            if (!in_quotes && (c == L' ' || c == L'\t')) break;
+            if (c == L'\\') {
+                std::size_t slashes = 0u;
+                while (pos < cmd_line.size() && cmd_line[pos] == L'\\') {
+                    ++slashes;
+                    ++pos;
+                }
+                if (pos < cmd_line.size() && cmd_line[pos] == L'"') {
+                    out.append(slashes / 2u, L'\\');
+                    if ((slashes % 2u) != 0u) {
+                        out.push_back(L'"');
+                    } else {
+                        in_quotes = !in_quotes;
+                    }
+                    ++pos;
+                } else {
+                    out.append(slashes, L'\\');
+                }
+                continue;
+            }
+            if (c == L'"') {
+                in_quotes = !in_quotes;
+                ++pos;
+                continue;
+            }
+            out.push_back(c);
+            ++pos;
+        }
+        return true;
+    };
+
+    unsigned mask = 0u;
+    std::size_t pos = 0u;
+    std::wstring tok;
+    std::wstring val;
+    while (next_token(pos, tok)) {
+        for (std::size_t i = 0u; i < 5u; ++i) {
+            const auto flag = kFlags[i];
+            if (tok == flag) {
+                if (next_token(pos, val)) {
+                    std::string narrowed;
+                    if (NarrowAsciiToken(val, narrowed, kMaxLens[i])) {
+                        ScrubString(slots[i]);
+                        slots[i] = std::move(narrowed);
+                        mask |= (1u << i);
+                    }
+                    ScrubWString(val);
+                }
+                break;
+            }
+            if (tok.size() > flag.size() + 1u &&
+                tok.compare(0u, flag.size(), flag) == 0 &&
+                tok[flag.size()] == L'=') {
+                std::string narrowed;
+                if (NarrowAsciiToken(std::wstring_view(tok).substr(flag.size() + 1u), narrowed, kMaxLens[i])) {
+                    ScrubString(slots[i]);
+                    slots[i] = std::move(narrowed);
+                    mask |= (1u << i);
+                }
+                break;
+            }
+        }
+        ScrubWString(tok);
+    }
+    return mask;
+}
+
+std::optional<adapters::sessions::dofus::ZaapLaunchParams> ParseZaapSlots(std::string (&slots)[5]) {
+    std::string payload;
+    payload.reserve(512u);
+    for (std::size_t i = 0u; i < 5u; ++i) {
+        if (slots[i].empty()) {
+            ScrubString(payload);
+            return std::nullopt;
+        }
+        payload += slots[i];
+        payload.push_back('\n');
+    }
+    auto parsed = adapters::sessions::dofus::ZaapLaunchParams::ParsePayload(payload);
+    ScrubString(payload);
+    return parsed;
+}
+
+}  // namespace
+
 std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromEnvironment() {
 #ifdef _WIN32
     constexpr const char* kNames[5] = {
@@ -307,6 +439,89 @@ std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromEnv
 #else
     return std::nullopt;
 #endif
+}
+
+std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromCommandLine(
+    std::wstring_view cmd_line) {
+    std::string slots[5]{};
+    struct ScrubSlots {
+        std::string (&s)[5];
+        ~ScrubSlots() noexcept {
+            for (auto& item : s) ScrubString(item);
+        }
+    } guard{slots};
+    const unsigned mask = ExtractZaapCliFields(cmd_line, slots);
+    if (mask != 0x1Fu) return std::nullopt;
+    return ParseZaapSlots(slots);
+}
+
+std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromEnvironmentOrCommandLine(
+    const wchar_t* cmd_line,
+    std::string* out_diag) {
+    std::string slots[5]{};
+    struct ScrubSlots {
+        std::string (&s)[5];
+        ~ScrubSlots() noexcept {
+            for (auto& item : s) ScrubString(item);
+        }
+    } guard{slots};
+
+    unsigned env_mask = 0u;
+#ifdef _WIN32
+    constexpr const char* kNames[5] = {
+        "ZAAP_PORT", "ZAAP_GAME", "ZAAP_RELEASE", "ZAAP_INSTANCE_ID", "ZAAP_HASH"
+    };
+    char buf[260]{};
+    for (std::size_t i = 0u; i < 5u; ++i) {
+        const DWORD len = GetEnvironmentVariableA(kNames[i], buf, static_cast<DWORD>(sizeof(buf)));
+        if (len > 0u && len < sizeof(buf)) {
+            slots[i].assign(buf, len);
+            env_mask |= (1u << i);
+        }
+        SecureZeroMemory(buf, sizeof(buf));
+    }
+#endif
+
+    unsigned cli_mask = 0u;
+    if (env_mask != 0x1Fu) {
+        std::wstring_view effective_cli{};
+        if (cmd_line != nullptr && *cmd_line != L'\0') {
+            effective_cli = cmd_line;
+        }
+#ifdef _WIN32
+        else if (const wchar_t* proc_cli = GetCommandLineW(); proc_cli != nullptr) {
+            effective_cli = proc_cli;
+        }
+#endif
+        if (!effective_cli.empty()) {
+            std::string cli_slots[5]{};
+            ScrubSlots cli_guard{cli_slots};
+            cli_mask = ExtractZaapCliFields(effective_cli, cli_slots);
+            for (std::size_t i = 0u; i < 5u; ++i) {
+                if ((env_mask & (1u << i)) == 0u && (cli_mask & (1u << i)) != 0u) {
+                    slots[i] = std::move(cli_slots[i]);
+                }
+            }
+        }
+    }
+
+    const unsigned combined_mask = env_mask | cli_mask;
+    if (combined_mask != 0x1Fu) {
+        if (out_diag != nullptr) {
+            char diag[64]{};
+            std::snprintf(diag, sizeof(diag), "env_mask=0x%02x cli_mask=0x%02x", env_mask, cli_mask);
+            *out_diag = diag;
+        }
+        return std::nullopt;
+    }
+
+    auto parsed = ParseZaapSlots(slots);
+    if (!parsed.has_value() && out_diag != nullptr) {
+        char diag[80]{};
+        std::snprintf(diag, sizeof(diag), "env_mask=0x%02x cli_mask=0x%02x parse_rejected", env_mask, cli_mask);
+        *out_diag = diag;
+    }
+    return parsed;
 }
 
 void ClearZaapHashEnvironment() noexcept {

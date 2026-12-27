@@ -356,39 +356,46 @@ int WINAPI HookUnityMain2(HINSTANCE inst, LPCWSTR data_dir, LPWSTR cmd_line, int
             host::SingleWindowLiveHost::AppendDiagnosticLine(client_root, "proxy=dedicated_abort reason=il2cpp_hook_failed");
             return ERROR_NOT_READY;
         }
-    } else if (auto zaap = host::ReadZaapParamsFromEnvironment()) {
-        const auto client_root = ResolveClientRoot();
-        std::string decline_reason;
-        auto election = state->pipe_server.ElectOrRelay(
-            default_pipe_name.c_str(), host::kDefaultInitMutexName, *zaap, true, false,
-            [&] {
-                if (client_root.empty()) {
-                    decline_reason = "client_root_unavailable";
-                    return false;
-                }
-                return host::SingleWindowLiveHost::CanStartNeutralHost(
-                    client_root, ResolveProfilesRoot(client_root), &decline_reason);
-            },
-            &host::NeutralHostBootstrap::StartDedicatedProcess);
-        zaap->Scrub();
-        if (election.role == host::HostElectionRole::RelayedToHost) {
-            host::ClearZaapHashEnvironment();
-            host::CloseHostProcessHandle(election.host_process_handle);
-            return host::WaitForAccountClosure(election.connection) ? 0 : ERROR_BROKEN_PIPE;
-        }
-        if (election.role == host::HostElectionRole::FallbackVanilla) {
-            host::SingleWindowLiveHost::AppendDiagnosticLine(
-                client_root,
-                "proxy=fallback_vanilla reason=" +
-                    (decline_reason.empty() ? std::string("election_fallback") : decline_reason));
+    } else {
+        std::string zaap_diag;
+        auto zaap = host::ReadZaapParamsFromEnvironmentOrCommandLine(cmd_line, &zaap_diag);
+        if (zaap.has_value()) {
+            const auto client_root = ResolveClientRoot();
+            std::string decline_reason;
+            auto election = state->pipe_server.ElectOrRelay(
+                default_pipe_name.c_str(), host::kDefaultInitMutexName, *zaap, true, false,
+                [&] {
+                    if (client_root.empty()) {
+                        decline_reason = "client_root_unavailable";
+                        return false;
+                    }
+                    return host::SingleWindowLiveHost::CanStartNeutralHost(
+                        client_root, ResolveProfilesRoot(client_root), &decline_reason);
+                },
+                &host::NeutralHostBootstrap::StartDedicatedProcess);
+            zaap->Scrub();
+            if (election.role == host::HostElectionRole::RelayedToHost) {
+                host::ClearZaapHashEnvironment();
+                host::CloseHostProcessHandle(election.host_process_handle);
+                return host::WaitForAccountClosure(election.connection) ? 0 : ERROR_BROKEN_PIPE;
+            }
+            if (election.role == host::HostElectionRole::FallbackVanilla) {
+                host::SingleWindowLiveHost::AppendDiagnosticLine(
+                    client_root,
+                    "proxy=fallback_vanilla reason=" +
+                        (decline_reason.empty() ? std::string("election_fallback") : decline_reason));
+            } else {
+                host::SingleWindowLiveHost::AppendDiagnosticLine(
+                    client_root, "proxy=launch_failed reason=dedicated_host_not_ready");
+                return ERROR_NOT_READY;
+            }
         } else {
             host::SingleWindowLiveHost::AppendDiagnosticLine(
-                client_root, "proxy=launch_failed reason=dedicated_host_not_ready");
-            return ERROR_NOT_READY;
+                ResolveClientRoot(),
+                zaap_diag.empty()
+                    ? std::string("proxy=fallback_vanilla reason=no_zaap_env")
+                    : ("proxy=fallback_vanilla reason=no_zaap_env " + zaap_diag));
         }
-    } else {
-        host::SingleWindowLiveHost::AppendDiagnosticLine(
-            ResolveClientRoot(), "proxy=fallback_vanilla reason=no_zaap_env");
     }
 
     // Start Unity directly in its normal single visible window (never SW_HIDE / cloaked).

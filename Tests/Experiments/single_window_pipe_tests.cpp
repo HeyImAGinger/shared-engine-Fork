@@ -255,9 +255,39 @@ void TestDefaultPipeNameIsSessionScopedAndStalledPeerCancelsCleanly() {
 #endif
 }
 
+void TestReadZaapParamsFromCommandLineLauncherV1() {
+    // Ankama Launcher 1 passes Zaap parameters on the command line without setting ZAAP_* env vars.
+    const std::wstring cli =
+        L"Dofus.exe -logFile \"C:\\ProgramData\\zaap\\gamesLogs\\dofus-dofus3\\dofus.12345.log\" "
+        L"--port 26116 --gameName dofus --gameRelease dofus3 --instanceId 3 --hash deadbeef01234567 "
+        L"--canLogin true --langCode fr --autoConnectType 2 --connectionPort 5555 --4kReady -force-d3d11";
+    const auto parsed = ReadZaapParamsFromCommandLine(cli);
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->port == 26116);
+    REQUIRE(parsed->game == "dofus");
+    REQUIRE(parsed->release == "dofus3");
+    REQUIRE(parsed->instance_id == 3);
+    REQUIRE(parsed->hash == "deadbeef01234567");
+
+    // Also accept --flag=value syntax and quoted values.
+    const auto eq_parsed = ReadZaapParamsFromCommandLine(
+        L"--port=26117 --gameName=\"dofus\" --gameRelease=dofus3 --instanceId=8 --hash=\"cafebabe\"");
+    REQUIRE(eq_parsed.has_value());
+    REQUIRE(eq_parsed->port == 26117 && eq_parsed->instance_id == 8 && eq_parsed->hash == "cafebabe");
+
+    // Missing --hash must fail cleanly and report non-secret bitmask diagnostics.
+    std::string diag;
+    const auto missing = ReadZaapParamsFromEnvironmentOrCommandLine(
+        L"Dofus.exe --port 26116 --gameName dofus --gameRelease dofus3 --instanceId 3",
+        &diag);
+    REQUIRE(!missing.has_value());
+    REQUIRE(diag.find("cli_mask=0x0f") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
+    TestReadZaapParamsFromCommandLineLauncherV1();
     TestDefaultPipeNameIsSessionScopedAndStalledPeerCancelsCleanly();
     TestIndependentClosures();
     TestElectAndRelayLoopback();

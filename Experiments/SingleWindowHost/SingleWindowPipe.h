@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "Runtime/Adapters/Sessions/Dofus/ZaapBootstrap.h"
@@ -42,6 +43,18 @@ struct HostElectionResult {
 // Reads ZAAP_PORT, ZAAP_GAME, ZAAP_RELEASE, ZAAP_INSTANCE_ID, ZAAP_HASH from the
 // current process environment. Returns nullopt if any variable is missing or invalid.
 std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromEnvironment();
+
+// Reads --port, --gameName, --gameRelease, --instanceId, --hash from a command line.
+// Supports both "--flag value" and "--flag=value". Returns nullopt if incomplete or invalid.
+std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromCommandLine(
+    std::wstring_view cmd_line);
+
+// Reads Zaap launch parameters from environment variables first, falling back per field
+// to command-line flags (used by Ankama Launcher 1 when ZAAP_* env vars are absent).
+// On failure, optional out_diag receives a non-secret summary (present masks / reason).
+std::optional<adapters::sessions::dofus::ZaapLaunchParams> ReadZaapParamsFromEnvironmentOrCommandLine(
+    const wchar_t* cmd_line,
+    std::string* out_diag = nullptr);
 
 // Clears ZAAP_HASH from the current process environment after successful relay.
 void ClearZaapHashEnvironment() noexcept;

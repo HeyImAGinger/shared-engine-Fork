@@ -74,17 +74,26 @@ struct DisplayOptions {
     std::wstring language = L"fr";
     std::wstring directx{};
     std::wstring log_file{};
+    std::wstring game_name{};
+    std::wstring game_release{};
     std::uint16_t connection_port = 5555u;
     bool hd = false;
     bool ultra_hd = false;
 };
 
-DisplayOptions ReadDisplayOptions() {
+bool IsSafeIdentifierToken(std::wstring_view value) noexcept {
+    constexpr std::wstring_view allowed =
+        L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    return !value.empty() && value.size() <= 128u && value.find_first_not_of(allowed) == value.npos;
+}
+
+DisplayOptions ReadDisplayOptionsFrom(const wchar_t* raw_cmd_line) {
     DisplayOptions result{};
+    if (raw_cmd_line == nullptr || *raw_cmd_line == L'\0') return result;
     int count = 0;
-    const std::unique_ptr<wchar_t*, FreeArguments> args(CommandLineToArgvW(GetCommandLineW(), &count));
+    const std::unique_ptr<wchar_t*, FreeArguments> args(CommandLineToArgvW(raw_cmd_line, &count));
     if (!args) return result;
-    for (int i = 1; i < count; ++i) {
+    for (int i = 0; i < count; ++i) {
         const std::wstring_view flag = args.get()[i];
         if (flag == L"--hdReady") result.hd = true;
         if (flag == L"--4kReady") result.ultra_hd = true;
@@ -100,9 +109,19 @@ DisplayOptions ReadDisplayOptions() {
             if (const auto port = ParsePort(args.get()[++i])) result.connection_port = port;
         } else if (flag == L"-logFile") {
             result.log_file = args.get()[++i];
+        } else if (flag == L"--gameName") {
+            const std::wstring_view v = args.get()[++i];
+            if (IsSafeIdentifierToken(v)) result.game_name = std::wstring(v);
+        } else if (flag == L"--gameRelease") {
+            const std::wstring_view v = args.get()[++i];
+            if (IsSafeIdentifierToken(v)) result.game_release = std::wstring(v);
         }
     }
     return result;
+}
+
+DisplayOptions ReadDisplayOptions() {
+    return ReadDisplayOptionsFrom(GetCommandLineW());
 }
 
 std::string ConvertToUtf8(std::wstring_view value) {
@@ -161,19 +180,29 @@ void* NeutralHostBootstrap::StartDedicatedProcess() {
         L"SINGLE_WINDOW_PROFILES_ROOT", L"SystemDrive", L"SystemRoot", L"TEMP", L"TMP",
         L"USERDOMAIN", L"USERNAME", L"USERPROFILE", L"windir", L"ZAAP_GAME", L"ZAAP_RELEASE"
     };
+    const auto display = ReadDisplayOptions();
     std::wstring environment;
+    bool has_zaap_game = false;
+    bool has_zaap_release = false;
     for (const auto* key : allowed) {
         const DWORD size = GetEnvironmentVariableW(key, nullptr, 0);
         if (!size) continue;
         std::wstring value(size, L'\0');
         const DWORD copied = GetEnvironmentVariableW(key, value.data(), size);
         if (copied >= size) return nullptr;
+        if (std::wcscmp(key, L"ZAAP_GAME") == 0) has_zaap_game = true;
+        if (std::wcscmp(key, L"ZAAP_RELEASE") == 0) has_zaap_release = true;
         environment.append(key).append(L"=").append(value.data(), copied).push_back(L'\0');
+    }
+    if (!has_zaap_game && !display.game_name.empty()) {
+        environment.append(L"ZAAP_GAME=").append(display.game_name).push_back(L'\0');
+    }
+    if (!has_zaap_release && !display.game_release.empty()) {
+        environment.append(L"ZAAP_RELEASE=").append(display.game_release).push_back(L'\0');
     }
     if (environment.empty()) return nullptr;
     environment.push_back(L'\0');
 
-    const auto display = ReadDisplayOptions();
     std::wstring command;
     AppendArgument(command, image);
     AppendArgument(command, kDedicatedHostOption);
@@ -203,8 +232,14 @@ void* NeutralHostBootstrap::StartDedicatedProcess() {
 bool NeutralHostBootstrap::Prepare(const wchar_t* executable, const wchar_t* original_cmd_line) {
 #ifdef _WIN32
     if (prepared_ || executable == nullptr || *executable == L'\0') return false;
-    const std::wstring game = ReadEnvironmentW(L"ZAAP_GAME");
-    const std::wstring release = ReadEnvironmentW(L"ZAAP_RELEASE");
+    std::wstring game = ReadEnvironmentW(L"ZAAP_GAME");
+    std::wstring release = ReadEnvironmentW(L"ZAAP_RELEASE");
+    const auto display = ReadDisplayOptions();
+    if (game.empty() || release.empty()) {
+        const auto cli_opts = ReadDisplayOptionsFrom(original_cmd_line);
+        if (game.empty()) game = !cli_opts.game_name.empty() ? cli_opts.game_name : display.game_name;
+        if (release.empty()) release = !cli_opts.game_release.empty() ? cli_opts.game_release : display.game_release;
+    }
     if (game.empty() || release.empty()) return false;
 
     const std::wstring_view path = executable;
@@ -215,7 +250,6 @@ bool NeutralHostBootstrap::Prepare(const wchar_t* executable, const wchar_t* ori
 
     char local_hash[33]{};
     if (!neutral_zaap::GenerateRandomHexHash(local_hash)) return false;
-    const auto display = ReadDisplayOptions();
     const neutral_zaap::DisplaySettings settings{
         NarrowAscii(display.language),
         display.connection_port,
