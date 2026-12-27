@@ -10,6 +10,8 @@ function(single_window_configure_cxx target_name)
         CXX_EXTENSIONS OFF
     )
     if(MSVC)
+        set_property(TARGET ${target_name} PROPERTY
+            MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(${target_name} PRIVATE /W4 /WX /utf-8 /sdl /GS)
         get_target_property(_sw_target_type ${target_name} TYPE)
         if(_sw_target_type STREQUAL "SHARED_LIBRARY" OR _sw_target_type STREQUAL "EXECUTABLE")

@@ -83,7 +83,14 @@ public:
     // Pre-flight check before modifying launcher environment or claiming neutral host role.
     static bool CanStartNeutralHost(
         const std::filesystem::path& client_root,
-        const std::filesystem::path& profiles_root);
+        const std::filesystem::path& profiles_root,
+        std::string* out_reason = nullptr);
+
+    // Writes a sanitized diagnostic line into <client_root>/shared-engine-logs/single-window-host.log
+    // (falling back to %TEMP%/shared-engine-logs/single-window-host.log when client_root is not writable).
+    static void AppendDiagnosticLine(
+        const std::filesystem::path& client_root,
+        std::string_view message);
 
     // Instance pre-flight that loads and caches the startup compatibility profile once
     // on this host so InitializeNeutralAfterIl2CppInit reuses it with zero extra disk reads.

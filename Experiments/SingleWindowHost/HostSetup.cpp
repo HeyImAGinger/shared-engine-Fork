@@ -41,16 +41,60 @@ adapters::compatibility::dofus::InstalledClientLoadRequest MakeInstalledProfileR
     return req;
 }
 
+std::filesystem::path ResolveHostLogPath(const std::filesystem::path& client_root) {
+#ifdef _WIN32
+    if (!client_root.empty() &&
+        !diagnostics::CreateLogDirectory(client_root.wstring(), diagnostics::kDiagnosticDirectory).empty()) {
+        return client_root / diagnostics::kDiagnosticDirectory / L"single-window-host.log";
+    }
+    wchar_t temporary[MAX_PATH + 1]{};
+    const DWORD length = GetTempPathW(MAX_PATH + 1u, temporary);
+    if (length > 0u && length < MAX_PATH + 1u &&
+        !diagnostics::CreateLogDirectory(temporary, diagnostics::kDiagnosticDirectory).empty()) {
+        return std::filesystem::path(temporary) / diagnostics::kDiagnosticDirectory /
+               L"single-window-host.log";
+    }
+    return {};
+#else
+    if (client_root.empty()) return {};
+    std::error_code ec;
+    const auto log_dir = client_root / "shared-engine-logs";
+    std::filesystem::create_directories(log_dir, ec);
+    return ec ? std::filesystem::path{} : (log_dir / "single-window-host.log");
+#endif
+}
+
 }  // namespace
+
+void SingleWindowLiveHost::AppendDiagnosticLine(
+    const std::filesystem::path& client_root,
+    std::string_view message) {
+    SingleWindowLiveHost sink{};
+    sink.log_path_ = ResolveHostLogPath(client_root);
+    sink.LogLine(std::string(message));
+}
 
 bool SingleWindowLiveHost::CanStartNeutralHost(
     const std::filesystem::path& client_root,
-    const std::filesystem::path& profiles_root) {
+    const std::filesystem::path& profiles_root,
+    std::string* out_reason) {
     adapters::compatibility::dofus::ProfileLoader loader{};
     const auto loaded = loader.LoadInstalledClientOnce(
         MakeInstalledProfileRequest(client_root, profiles_root));
-    return loaded.Succeeded() &&
-           bootstrap::host::SupportsNeutralSecondaryCompositor(*loaded.profile);
+    if (!loaded.Succeeded()) {
+        if (out_reason != nullptr) {
+            *out_reason = std::string("profile_rejected status=") +
+                          adapters::compatibility::dofus::ProfileLoadStatusName(loaded.status);
+        }
+        return false;
+    }
+    if (!bootstrap::host::SupportsNeutralSecondaryCompositor(*loaded.profile)) {
+        if (out_reason != nullptr) {
+            *out_reason = "missing_neutral_capability";
+        }
+        return false;
+    }
+    return true;
 }
 
 bool SingleWindowLiveHost::PreflightNeutralHost(
@@ -58,8 +102,18 @@ bool SingleWindowLiveHost::PreflightNeutralHost(
     const std::filesystem::path& profiles_root) {
     const auto loaded = profile_loader_.LoadInstalledClientOnce(
         MakeInstalledProfileRequest(client_root, profiles_root));
-    return loaded.Succeeded() &&
-           bootstrap::host::SupportsNeutralSecondaryCompositor(*loaded.profile);
+    if (!loaded.Succeeded()) {
+        AppendDiagnosticLine(
+            client_root,
+            std::string("host=preflight_rejected status=") +
+                adapters::compatibility::dofus::ProfileLoadStatusName(loaded.status));
+        return false;
+    }
+    if (!bootstrap::host::SupportsNeutralSecondaryCompositor(*loaded.profile)) {
+        AppendDiagnosticLine(client_root, "host=preflight_rejected reason=missing_neutral_capability");
+        return false;
+    }
+    return true;
 }
 
 bool SingleWindowLiveHost::InitializeAfterIl2CppInit(
@@ -107,36 +161,16 @@ bool SingleWindowLiveHost::InitializeHost(
     client_root_ = client_root;
     profiles_root_ = profiles_root;
     pipe_server_ = pipe_server;
-    log_path_.clear();
-#ifdef _WIN32
-    if (!diagnostics::CreateLogDirectory(client_root_.wstring(), diagnostics::kDiagnosticDirectory).empty()) {
-        log_path_ = client_root_ / diagnostics::kDiagnosticDirectory / L"single-window-host.log";
-    } else {
-        wchar_t temporary[MAX_PATH + 1]{};
-        const DWORD length = GetTempPathW(MAX_PATH + 1u, temporary);
-        if (length > 0u && length < MAX_PATH + 1u &&
-            !diagnostics::CreateLogDirectory(temporary, diagnostics::kDiagnosticDirectory).empty()) {
-            log_path_ = std::filesystem::path(temporary) / diagnostics::kDiagnosticDirectory /
-                        L"single-window-host.log";
-        }
-    }
-#else
-    {
-        std::error_code ec;
-        const auto log_dir = client_root_ / "shared-engine-logs";
-        std::filesystem::create_directories(log_dir, ec);
-        if (!ec) {
-            log_path_ = log_dir / "single-window-host.log";
-        }
-    }
-#endif
+    log_path_ = ResolveHostLogPath(client_root_);
 
     LogLine(IsNeutral() ? "host=init_begin mode=neutral" : "host=init_begin mode=attached");
 
     const auto loaded = profile_loader_.LoadInstalledClientOnce(
         MakeInstalledProfileRequest(client_root_, profiles_root_));
     if (!loaded.Succeeded()) {
-        LogLine("host=profile_rejected detail=" + loaded.detail);
+        LogLine(std::string("host=profile_rejected status=") +
+                adapters::compatibility::dofus::ProfileLoadStatusName(loaded.status) +
+                " detail=" + loaded.detail);
         return false;
     }
     LogLine(std::string("host=profile_loaded source=") +

@@ -165,24 +165,12 @@ std::optional<std::string> ReadBoundedFile(
 }
 
 std::optional<std::string> ReadClientVersionFromReleaseJson(
-    const std::filesystem::path& release_json_path,
-    const std::filesystem::path* required_location) {
+    const std::filesystem::path& release_json_path) {
     const auto content = ReadBoundedFile(release_json_path, kMaxReleaseJsonBytes);
     if (!content.has_value()) return std::nullopt;
     const auto parsed = ParseStrictJson(*content);
     if (!parsed.Ok() || !parsed.root.IsObject()) return std::nullopt;
     const auto& obj = std::get<JsonObject>(parsed.root.value);
-
-    if (required_location != nullptr) {
-        const auto* loc_v = FindJsonField(obj, "location");
-        if (loc_v == nullptr || !loc_v->IsString()) return std::nullopt;
-        std::error_code ec1;
-        std::error_code ec2;
-        const auto canon_loc = std::filesystem::weakly_canonical(
-            std::filesystem::path(std::get<std::string>(loc_v->value)), ec1);
-        const auto canon_req = std::filesystem::weakly_canonical(*required_location, ec2);
-        if (ec1 || ec2 || canon_loc != canon_req) return std::nullopt;
-    }
 
     const auto* ver_v = FindJsonField(obj, "version");
     if (ver_v == nullptr || !ver_v->IsString()) return std::nullopt;
@@ -195,25 +183,7 @@ std::optional<std::string> ReadClientVersionFromReleaseJson(
 }
 
 std::optional<std::string> ReadInstalledClientVersion(const std::filesystem::path& client_root) {
-    if (auto local_ver = ReadClientVersionFromReleaseJson(client_root / "release.json", nullptr);
-        local_ver.has_value()) {
-        return local_ver;
-    }
-#ifdef _WIN32
-    char* appdata_buf = nullptr;
-    std::size_t appdata_len = 0u;
-    if (_dupenv_s(&appdata_buf, &appdata_len, "APPDATA") == 0 && appdata_buf != nullptr) {
-        const std::filesystem::path rel_path =
-            std::filesystem::path(appdata_buf) / "zaap" / "repositories" / "production" /
-            "dofus" / "dofus3" / "release.json";
-        std::free(appdata_buf);
-        if (auto zaap_ver = ReadClientVersionFromReleaseJson(rel_path, &client_root);
-            zaap_ver.has_value()) {
-            return zaap_ver;
-        }
-    }
-#endif
-    return std::nullopt;
+    return ReadClientVersionFromReleaseJson(client_root / "release.json");
 }
 
 bool SameObservedFingerprint(
@@ -298,6 +268,35 @@ std::optional<std::filesystem::path> FindUniqueIl2CppMetadataPath(
 
 }  // namespace
 
+const char* ProfileLoadStatusName(ProfileLoadStatus status) noexcept {
+    switch (status) {
+        case ProfileLoadStatus::Loaded: return "Loaded";
+        case ProfileLoadStatus::MissingRequiredObservation: return "MissingRequiredObservation";
+        case ProfileLoadStatus::ProfileDirectoryNotFound: return "ProfileDirectoryNotFound";
+        case ProfileLoadStatus::ProfileMissing: return "ProfileMissing";
+        case ProfileLoadStatus::InvalidJson: return "InvalidJson";
+        case ProfileLoadStatus::DuplicateJsonKey: return "DuplicateJsonKey";
+        case ProfileLoadStatus::UnsupportedSchemaVersion: return "UnsupportedSchemaVersion";
+        case ProfileLoadStatus::InvalidProfileField: return "InvalidProfileField";
+        case ProfileLoadStatus::UnknownClientVersion: return "UnknownClientVersion";
+        case ProfileLoadStatus::AssemblyHashMismatch: return "AssemblyHashMismatch";
+        case ProfileLoadStatus::MetadataHashMismatch: return "MetadataHashMismatch";
+        case ProfileLoadStatus::EngineVersionMismatch: return "EngineVersionMismatch";
+        case ProfileLoadStatus::PlayerHashMismatch: return "PlayerHashMismatch";
+        case ProfileLoadStatus::AmbiguousProfile: return "AmbiguousProfile";
+        case ProfileLoadStatus::ProvenanceMismatch: return "ProvenanceMismatch";
+        case ProfileLoadStatus::RevisionMismatch: return "RevisionMismatch";
+        case ProfileLoadStatus::CatalogMissing: return "CatalogMissing";
+        case ProfileLoadStatus::CatalogHashMismatch: return "CatalogHashMismatch";
+        case ProfileLoadStatus::CatalogMetadataMismatch: return "CatalogMetadataMismatch";
+        case ProfileLoadStatus::InvalidSymbolCatalog: return "InvalidSymbolCatalog";
+        case ProfileLoadStatus::MissingMandatoryCapability: return "MissingMandatoryCapability";
+        case ProfileLoadStatus::RuntimePlayabilityClaimRejected: return "RuntimePlayabilityClaimRejected";
+        case ProfileLoadStatus::AlreadyLoadedDifferentClient: return "AlreadyLoadedDifferentClient";
+    }
+    return "Unknown";
+}
+
 core::diagnostics::CapabilityCheckResult ProfileLoadResult::ToReadinessResult() const {
     using core::diagnostics::CapabilityCheckResult;
     using core::diagnostics::ReadinessReason;
@@ -358,6 +357,12 @@ std::optional<std::string> ProfileLoader::ReadFileBytes(const std::filesystem::p
 }
 
 ProfileLoadResult ProfileLoader::LoadOnce(const ProfileLoadRequest& request) {
+    return LoadOnceInternal(request, /*allow_absent_client_version=*/false);
+}
+
+ProfileLoadResult ProfileLoader::LoadOnceInternal(
+    const ProfileLoadRequest& request,
+    bool allow_absent_client_version) {
     if (cached_profile_ != nullptr) {
         ProfileLoadResult cached{};
         cached.runtime_playability_verified = false;
@@ -382,7 +387,7 @@ ProfileLoadResult ProfileLoader::LoadOnce(const ProfileLoadRequest& request) {
         return cached;
     }
 
-    ProfileLoadResult res = LoadAndValidateFromDisk(request);
+    ProfileLoadResult res = LoadAndValidateFromDisk(request, allow_absent_client_version);
     if (res.Succeeded()) {
         cached_profile_ = res.profile;
         cached_candidates_ = res.discovered_candidates;
@@ -445,24 +450,28 @@ ProfileLoadResult ProfileLoader::LoadInstalledClientOnce(
     const auto data_dir = metadata_path->parent_path().parent_path().parent_path();
     const auto observed_client_ver = ReadInstalledClientVersion(request.client_root);
     const auto observed_engine_ver = ReadInstalledEngineVersion(data_dir);
-    if (!observed_client_ver.has_value() || !observed_engine_ver.has_value()) {
+    if (!observed_engine_ver.has_value()) {
         out.status = ProfileLoadStatus::MissingRequiredObservation;
         out.detail =
-            "Unable to observe installed client_version (release.json) and engine_version (globalgamemanagers) independently of candidate profiles.";
+            "Unable to observe installed engine_version (globalgamemanagers) independently of candidate profiles.";
         return out;
     }
 
-    // A candidate cannot select its own provenance. Use only independently observed facts.
+    // Match installed binaries strictly from client_root (three binary SHA-256 hashes +
+    // globalgamemanagers engine_version, plus optional local release.json cross-check)
+    // without depending on any external launcher metadata path.
     ProfileLoadRequest req{};
     req.profiles_root = request.profiles_root;
-    req.observed.client_version = *observed_client_ver;
+    if (observed_client_ver.has_value()) {
+        req.observed.client_version = *observed_client_ver;
+    }
     req.observed.engine_version = *observed_engine_ver;
     req.observed.assembly_sha256 = *asm_sha;
     req.observed.metadata_sha256 = *meta_sha;
     req.observed.player_sha256 = *player_sha;
     req.required_mandatory_mask = request.required_mandatory_mask;
     req.embedded_profile = request.embedded_profile;
-    ProfileLoadResult res = LoadOnce(req);
+    ProfileLoadResult res = LoadOnceInternal(req, /*allow_absent_client_version=*/!observed_client_ver.has_value());
     if (res.Succeeded()) {
         cached_from_installed_client_ = true;
         cached_client_root_ = request.client_root;
@@ -470,12 +479,14 @@ ProfileLoadResult ProfileLoader::LoadInstalledClientOnce(
     return res;
 }
 
-ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(const ProfileLoadRequest& request) {
+ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(
+    const ProfileLoadRequest& request,
+    bool allow_absent_client_version) {
     ProfileLoadResult out{};
     out.runtime_playability_verified = false;
     out.unavailable_optional_mask = core::diagnostics::kOptionalCountersMask;
 
-    if (request.observed.client_version.empty() ||
+    if ((!allow_absent_client_version && request.observed.client_version.empty()) ||
         request.observed.engine_version.empty() ||
         request.observed.assembly_sha256.empty() ||
         request.observed.metadata_sha256.empty()) {
@@ -498,7 +509,8 @@ ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(const ProfileLoadReques
         std::filesystem::exists(request.profiles_root, ec);
     if (!has_disk_root) {
         if (request.embedded_profile.has_value()) {
-            return LoadAndValidateEmbedded(request, *request.embedded_profile);
+            return LoadAndValidateEmbedded(
+                request, *request.embedded_profile, allow_absent_client_version);
         }
         out.status = ProfileLoadStatus::ProfileDirectoryNotFound;
         out.detail = "Compatibility profiles directory does not exist.";
@@ -561,33 +573,60 @@ ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(const ProfileLoadReques
         headers.push_back(std::move(header));
     }
 
-    std::size_t fingerprint_matches = 0u;
+    std::vector<const ParsedProfileHeader*> fingerprint_matched;
     std::vector<const ParsedProfileHeader*> version_matches;
+    bool any_assembly_match = false;
+    bool any_metadata_match = false;
     for (const auto& h : headers) {
-        if (h.assembly_sha256 == request.observed.assembly_sha256 &&
-            h.metadata_sha256 == request.observed.metadata_sha256 &&
-            (h.unity_player_sha256.empty() || request.observed.player_sha256.empty() ||
-             h.unity_player_sha256 == request.observed.player_sha256)) {
-            ++fingerprint_matches;
+        const bool asm_ok = (h.assembly_sha256 == request.observed.assembly_sha256);
+        const bool meta_ok = (h.metadata_sha256 == request.observed.metadata_sha256);
+        const bool player_ok =
+            h.unity_player_sha256.empty() || request.observed.player_sha256.empty() ||
+            h.unity_player_sha256 == request.observed.player_sha256;
+        if (asm_ok) any_assembly_match = true;
+        if (asm_ok && meta_ok) any_metadata_match = true;
+        if (asm_ok && meta_ok && player_ok) {
+            fingerprint_matched.push_back(&h);
         }
-        if (h.client_version == request.observed.client_version) {
+        if (!request.observed.client_version.empty() &&
+            h.client_version == request.observed.client_version) {
             version_matches.push_back(&h);
         }
     }
-    if (request.observed.profile_provenance.empty() && fingerprint_matches > 1u) {
+    if (request.observed.profile_provenance.empty() && fingerprint_matched.size() > 1u) {
         out.status = ProfileLoadStatus::AmbiguousProfile;
         out.detail = "Multiple compatibility profiles match the installed client fingerprints.";
         return out;
     }
-    if (version_matches.empty()) {
-        out.status = ProfileLoadStatus::UnknownClientVersion;
-        out.detail = "No compatibility profile matches the observed client version.";
-        return out;
+
+    const std::vector<const ParsedProfileHeader*>* base_candidates = nullptr;
+    if (allow_absent_client_version && request.observed.client_version.empty()) {
+        if (fingerprint_matched.empty()) {
+            if (!any_assembly_match) {
+                out.status = ProfileLoadStatus::AssemblyHashMismatch;
+                out.detail = "Observed GameAssembly.dll SHA-256 does not match any compatibility profile.";
+            } else if (!any_metadata_match) {
+                out.status = ProfileLoadStatus::MetadataHashMismatch;
+                out.detail = "Observed global-metadata.dat SHA-256 does not match any compatibility profile.";
+            } else {
+                out.status = ProfileLoadStatus::PlayerHashMismatch;
+                out.detail = "Observed UnityPlayer.dll SHA-256 does not match any compatibility profile.";
+            }
+            return out;
+        }
+        base_candidates = &fingerprint_matched;
+    } else {
+        if (version_matches.empty()) {
+            out.status = ProfileLoadStatus::UnknownClientVersion;
+            out.detail = "No compatibility profile matches the observed client version.";
+            return out;
+        }
+        base_candidates = &version_matches;
     }
 
     std::vector<const ParsedProfileHeader*> selected_candidates;
     if (!request.observed.profile_provenance.empty()) {
-        for (const auto* h : version_matches) {
+        for (const auto* h : *base_candidates) {
             if (h->provenance == request.observed.profile_provenance) {
                 selected_candidates.push_back(h);
             }
@@ -598,7 +637,7 @@ ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(const ProfileLoadReques
             return out;
         }
     } else {
-        selected_candidates = version_matches;
+        selected_candidates = *base_candidates;
     }
 
     if (selected_candidates.size() > 1u) {
@@ -657,7 +696,8 @@ ProfileLoadResult ProfileLoader::LoadAndValidateFromDisk(const ProfileLoadReques
 
 ProfileLoadResult ProfileLoader::LoadAndValidateEmbedded(
     const ProfileLoadRequest& request,
-    const EmbeddedProfilePayload& embedded) {
+    const EmbeddedProfilePayload& embedded,
+    bool allow_absent_client_version) {
     ProfileLoadResult out{};
     out.runtime_playability_verified = false;
     out.unavailable_optional_mask = core::diagnostics::kOptionalCountersMask;
@@ -700,7 +740,8 @@ ProfileLoadResult ProfileLoader::LoadAndValidateEmbedded(
     cand.symbols_digest = chosen.symbols_sha256;
     out.discovered_candidates.push_back(std::move(cand));
 
-    if (chosen.client_version != request.observed.client_version) {
+    if ((!allow_absent_client_version || !request.observed.client_version.empty()) &&
+        chosen.client_version != request.observed.client_version) {
         out.status = ProfileLoadStatus::UnknownClientVersion;
         out.detail = "Embedded compatibility profile does not match the observed client version.";
         return out;

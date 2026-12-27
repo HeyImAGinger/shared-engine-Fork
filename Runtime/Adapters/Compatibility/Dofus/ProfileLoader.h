@@ -53,6 +53,8 @@ enum class ProfileLoadStatus : std::uint8_t {
     AlreadyLoadedDifferentClient = 22,
 };
 
+const char* ProfileLoadStatusName(ProfileLoadStatus status) noexcept;
+
 struct ProfileLoadRequest {
     std::filesystem::path profiles_root{};
     ClientFingerprint observed{};
@@ -124,10 +126,12 @@ public:
     std::uint64_t ClientFingerprintCount() const noexcept { return client_fingerprint_count_; }
 
 private:
-    ProfileLoadResult LoadAndValidateFromDisk(const ProfileLoadRequest& request);
+    ProfileLoadResult LoadOnceInternal(const ProfileLoadRequest& request, bool allow_absent_client_version);
+    ProfileLoadResult LoadAndValidateFromDisk(const ProfileLoadRequest& request, bool allow_absent_client_version);
     ProfileLoadResult LoadAndValidateEmbedded(
         const ProfileLoadRequest& request,
-        const EmbeddedProfilePayload& embedded);
+        const EmbeddedProfilePayload& embedded,
+        bool allow_absent_client_version);
     ProfileLoadResult ValidateChosenProfileAndSymbols(
         const ProfileLoadRequest& request,
         const ParsedProfileHeader& chosen,

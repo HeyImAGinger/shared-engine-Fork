@@ -2011,6 +2011,11 @@ struct HostLifetimeTest {
         const auto profiles_dir = client_dir / "missing_profiles";
         std::error_code ec;
         REQUIRE(std::filesystem::create_directory(client_dir));
+        std::string decline_reason;
+        REQUIRE(!SingleWindowLiveHost::CanStartNeutralHost(client_dir, profiles_dir, &decline_reason));
+        REQUIRE(decline_reason == "profile_rejected status=MissingRequiredObservation");
+        SingleWindowLiveHost::AppendDiagnosticLine(
+            client_dir, "proxy=fallback_vanilla reason=" + decline_reason);
         int dummy_module = 0;
         REQUIRE(!host.InitializeHost(&dummy_module, client_dir, profiles_dir, nullptr, nullptr));
         const auto root_log = client_dir / "single-window-host.log";
@@ -2021,7 +2026,10 @@ struct HostLifetimeTest {
         REQUIRE(in.is_open());
         const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         in.close();
+        REQUIRE(text.find("proxy=fallback_vanilla reason=profile_rejected status=MissingRequiredObservation") !=
+                std::string::npos);
         REQUIRE(text.find("host=init_begin") != std::string::npos);
+        REQUIRE(text.find("host=profile_rejected status=MissingRequiredObservation") != std::string::npos);
         std::filesystem::remove_all(client_dir, ec);
     }
 };

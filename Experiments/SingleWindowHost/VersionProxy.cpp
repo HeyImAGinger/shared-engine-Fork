@@ -318,11 +318,22 @@ int WINAPI HookUnityMain2(HINSTANCE inst, LPCWSTR data_dir, LPWSTR cmd_line, int
         wchar_t exe_path[MAX_PATH]{};
         const auto exe_len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
         const auto client_root = ResolveClientRoot();
-        if (!exe_len || exe_len >= MAX_PATH || client_root.empty() ||
-            !state->live_host.PreflightNeutralHost(client_root, ResolveProfilesRoot(client_root)) ||
-            !state->neutral_bootstrap.Prepare(exe_path, cmd_line) ||
-            !state->pipe_server.StartListening(default_pipe_name.c_str()) ||
-            !state->pipe_server.WaitForFirstLaunch()) {
+        if (!exe_len || exe_len >= MAX_PATH || client_root.empty()) {
+            return ERROR_NOT_READY;
+        }
+        if (!state->live_host.PreflightNeutralHost(client_root, ResolveProfilesRoot(client_root))) {
+            return ERROR_NOT_READY;
+        }
+        if (!state->neutral_bootstrap.Prepare(exe_path, cmd_line)) {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(client_root, "proxy=dedicated_abort reason=neutral_prepare_failed");
+            return ERROR_NOT_READY;
+        }
+        if (!state->pipe_server.StartListening(default_pipe_name.c_str())) {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(client_root, "proxy=dedicated_abort reason=pipe_listen_failed");
+            return ERROR_NOT_READY;
+        }
+        if (!state->pipe_server.WaitForFirstLaunch()) {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(client_root, "proxy=dedicated_abort reason=first_launch_timeout");
             return ERROR_NOT_READY;
         }
         // Initialize local crash reporting, VEH, and crash-helper process blocking
@@ -342,15 +353,21 @@ int WINAPI HookUnityMain2(HINSTANCE inst, LPCWSTR data_dir, LPWSTR cmd_line, int
                 effective_cmd_line = neutral_cmd;
             }
         } else {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(client_root, "proxy=dedicated_abort reason=il2cpp_hook_failed");
             return ERROR_NOT_READY;
         }
     } else if (auto zaap = host::ReadZaapParamsFromEnvironment()) {
+        const auto client_root = ResolveClientRoot();
+        std::string decline_reason;
         auto election = state->pipe_server.ElectOrRelay(
             default_pipe_name.c_str(), host::kDefaultInitMutexName, *zaap, true, false,
-            [] {
-                const auto root = ResolveClientRoot();
-                return !root.empty() && host::SingleWindowLiveHost::CanStartNeutralHost(
-                    root, ResolveProfilesRoot(root));
+            [&] {
+                if (client_root.empty()) {
+                    decline_reason = "client_root_unavailable";
+                    return false;
+                }
+                return host::SingleWindowLiveHost::CanStartNeutralHost(
+                    client_root, ResolveProfilesRoot(client_root), &decline_reason);
             },
             &host::NeutralHostBootstrap::StartDedicatedProcess);
         zaap->Scrub();
@@ -359,7 +376,19 @@ int WINAPI HookUnityMain2(HINSTANCE inst, LPCWSTR data_dir, LPWSTR cmd_line, int
             host::CloseHostProcessHandle(election.host_process_handle);
             return host::WaitForAccountClosure(election.connection) ? 0 : ERROR_BROKEN_PIPE;
         }
-        if (election.role != host::HostElectionRole::FallbackVanilla) return ERROR_NOT_READY;
+        if (election.role == host::HostElectionRole::FallbackVanilla) {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(
+                client_root,
+                "proxy=fallback_vanilla reason=" +
+                    (decline_reason.empty() ? std::string("election_fallback") : decline_reason));
+        } else {
+            host::SingleWindowLiveHost::AppendDiagnosticLine(
+                client_root, "proxy=launch_failed reason=dedicated_host_not_ready");
+            return ERROR_NOT_READY;
+        }
+    } else {
+        host::SingleWindowLiveHost::AppendDiagnosticLine(
+            ResolveClientRoot(), "proxy=fallback_vanilla reason=no_zaap_env");
     }
 
     // Start Unity directly in its normal single visible window (never SW_HIDE / cloaked).

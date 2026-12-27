@@ -1770,6 +1770,100 @@ void TestEmbeddedProfileValidationAndDiskPrecedence() {
            "Valid on-disk profile takes precedence over embedded profile");
 }
 
+void TestInstalledClientLoadsWithoutExternalReleaseJson() {
+    TempDirGuard root("installed_no_release_json");
+    const auto client_dir = root.path / "client";
+    const auto profiles_dir = root.path / "profiles";
+    const auto missing_profiles = root.path / "no_disk_profiles";
+
+    const std::string asm_bytes = "fake-game-assembly-launcher-agnostic";
+    const std::string meta_bytes = "fake-il2cpp-metadata-launcher-agnostic";
+    const std::string player_bytes = "fake-unity-player-launcher-agnostic";
+    WriteTextFile(client_dir / "GameAssembly.dll", asm_bytes);
+    WriteTextFile(client_dir / "UnityPlayer.dll", player_bytes);
+    WriteTextFile(client_dir / "Fixture_Data" / "il2cpp_data" / "Metadata" / "global-metadata.dat",
+                  meta_bytes);
+    {
+        std::string ggm(48u, '\0');
+        ggm[11] = static_cast<char>(22);
+        ggm.append("6001.2.3f1");
+        ggm.push_back('\0');
+        ggm.resize(128u, '\0');
+        WriteTextFile(client_dir / "Fixture_Data" / "globalgamemanagers", ggm);
+    }
+
+    FixtureSpec spec{};
+    spec.client_version = "9.4.2.1";
+    spec.engine_version = "6001.2.3f1";
+    spec.assembly_sha = ComputeSha256Hex(asm_bytes);
+    spec.metadata_sha = ComputeSha256Hex(meta_bytes);
+    spec.player_sha = ComputeSha256Hex(player_bytes);
+    WriteProfileBundle(profiles_dir / spec.client_version, spec);
+
+    const std::string symbols_json = BuildSymbolsJson(spec);
+    const std::string profile_json = BuildProfileJson(spec, ComputeSha256Hex(symbols_json));
+
+    // 1. Embedded 1-file profile succeeds strictly from binary hashes + globalgamemanagers (no release.json).
+    {
+        ProfileLoader loader;
+        InstalledClientLoadRequest req{};
+        req.client_root = client_dir;
+        req.profiles_root = missing_profiles;
+        req.embedded_profile = EmbeddedProfilePayload{profile_json, symbols_json};
+        const auto res = loader.LoadInstalledClientOnce(req);
+        Expect(res.Succeeded() && res.loaded_from_embedded && res.profile != nullptr,
+               "Installed client loads embedded profile without any release.json");
+        Expect(res.profile->ClientVersion() == spec.client_version,
+               "Loaded embedded profile preserves its declared client_version");
+    }
+
+    // 2. On-disk profile directory also succeeds without any release.json.
+    {
+        ProfileLoader loader;
+        InstalledClientLoadRequest req{};
+        req.client_root = client_dir;
+        req.profiles_root = profiles_dir;
+        const auto res = loader.LoadInstalledClientOnce(req);
+        Expect(res.Succeeded() && !res.loaded_from_embedded && res.profile != nullptr,
+               "Installed client loads on-disk profile without any release.json");
+    }
+
+    // 3. Ambiguous profiles matching the same binaries still fail closed without release.json.
+    {
+        FixtureSpec dup = spec;
+        dup.client_version = "9.4.2.2";
+        dup.provenance = "fixture-second";
+        WriteProfileBundle(profiles_dir / dup.client_version, dup);
+
+        ProfileLoader loader;
+        InstalledClientLoadRequest req{};
+        req.client_root = client_dir;
+        req.profiles_root = profiles_dir;
+        const auto res = loader.LoadInstalledClientOnce(req);
+        Expect(!res.Succeeded() && res.status == ProfileLoadStatus::AmbiguousProfile,
+               "Duplicate profiles claiming the same binaries remain rejected without release.json");
+        std::error_code ec;
+        std::filesystem::remove_all(profiles_dir / dup.client_version, ec);
+    }
+
+    // 4. Altered GameAssembly.dll fails closed with AssemblyHashMismatch without release.json.
+    {
+        WriteTextFile(client_dir / "GameAssembly.dll", "altered-game-assembly");
+        InstalledClientLoadRequest req{};
+        req.client_root = client_dir;
+        req.profiles_root = missing_profiles;
+        req.embedded_profile = EmbeddedProfilePayload{profile_json, symbols_json};
+        const auto emb_res = ProfileLoader{}.LoadInstalledClientOnce(req);
+        Expect(!emb_res.Succeeded() && emb_res.status == ProfileLoadStatus::AssemblyHashMismatch,
+               "Embedded profile rejects altered GameAssembly.dll without release.json");
+        req.profiles_root = profiles_dir;
+        req.embedded_profile.reset();
+        const auto disk_res = ProfileLoader{}.LoadInstalledClientOnce(req);
+        Expect(!disk_res.Succeeded() && disk_res.status == ProfileLoadStatus::AssemblyHashMismatch,
+               "On-disk profile rejects altered GameAssembly.dll without release.json");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1790,11 +1884,12 @@ int main() {
     TestRejectsOversizedProfileFile();
     TestPrivateProfileDiagnostics();
     TestEmbeddedProfileValidationAndDiskPrecedence();
+    TestInstalledClientLoadsWithoutExternalReleaseJson();
 
     if (g_failures > 0) {
         std::cerr << "Compatibility profile tests FAILED with " << g_failures << " failure(s).\n";
         return 1;
     }
-    std::cout << "PASS: Versioned compatibility profile tests passed (17 suites).\n";
+    std::cout << "PASS: Versioned compatibility profile tests passed (18 suites).\n";
     return 0;
 }
