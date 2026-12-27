@@ -55,9 +55,6 @@ def main() -> int:
             print("FAIL: --client-version conflicts with the installed client.", file=sys.stderr)
             return 1
         client_version = meta["client_version"] or args.client_version
-        if not client_version:
-            print("FAIL: Could not determine installed client version (use --client-version).", file=sys.stderr)
-            return 2
 
         observed = ObservedClient(
             client_version=client_version,
@@ -68,7 +65,11 @@ def main() -> int:
             provenance=args.provenance,
         )
 
-        bundle = discover_and_validate_profile(args.profiles_root, observed)
+        bundle = discover_and_validate_profile(
+            args.profiles_root,
+            observed,
+            allow_absent_client_version=not bool(client_version),
+        )
         metadata_path = client_root / "Dofus_Data/il2cpp_data/Metadata/global-metadata.dat"
         present_syms, missing_syms = verify_symbols_in_metadata_binary(metadata_path, bundle.symbols)
         present_pub, missing_pub = verify_optional_public_symbols_in_metadata_binary(metadata_path)

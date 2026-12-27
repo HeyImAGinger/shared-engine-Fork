@@ -956,9 +956,11 @@ def discover_and_validate_profile(
     profiles_root: Path,
     observed: ObservedClient,
     required_mandatory: Sequence[str] = MANDATORY_CAPABILITIES,
+    allow_absent_client_version: bool = False,
 ) -> ValidatedProfileBundle:
     """Discovers and validates a unique matching profile without fallback or merging."""
-    if not observed.client_version or not observed.engine_version or not observed.assembly_sha256 or not observed.metadata_sha256:
+    if ((not allow_absent_client_version and not observed.client_version)
+            or not observed.engine_version or not observed.assembly_sha256 or not observed.metadata_sha256):
         raise ProfileValidationError("MISSING_REQUIRED_OBSERVATION", "Observed fingerprint has missing required fields.")
     if not SHA256_RE.fullmatch(observed.assembly_sha256) or not SHA256_RE.fullmatch(observed.metadata_sha256):
         raise ProfileValidationError("MISSING_REQUIRED_OBSERVATION", "Observed binary SHA-256 values must be 64 lowercase hex chars.")
@@ -979,32 +981,44 @@ def discover_and_validate_profile(
         raise ProfileValidationError("PROFILE_MISSING", f"No profile.json found under {profiles_root}")
 
     parsed_headers = [(p, *_read_profile_header(p)) for p in candidates]
-    if not observed.provenance:
-        matches = sum(
-            h["assembly_sha256"] == observed.assembly_sha256
-            and h["metadata_sha256"] == observed.metadata_sha256
-            and (not observed.unity_player_sha256 or "unity_player_sha256" not in h
-                 or h["unity_player_sha256"] == observed.unity_player_sha256)
-            for _, h, _ in parsed_headers
-        )
-        if matches > 1:
-            raise ProfileValidationError("AMBIGUOUS_PROFILE", "Multiple profiles match the installed binaries.")
-    version_matches = [item for item in parsed_headers if item[1]["client_version"] == observed.client_version]
-    if not version_matches:
-        raise ProfileValidationError(
-            "UNKNOWN_CLIENT_VERSION",
-            f"No profile matches observed client_version '{observed.client_version}'.",
-        )
+    fingerprint_matches = [
+        item for item in parsed_headers
+        if item[1]["assembly_sha256"] == observed.assembly_sha256
+        and item[1]["metadata_sha256"] == observed.metadata_sha256
+        and (not observed.unity_player_sha256 or "unity_player_sha256" not in item[1]
+             or item[1]["unity_player_sha256"] == observed.unity_player_sha256)
+    ]
+    if not observed.provenance and len(fingerprint_matches) > 1:
+        raise ProfileValidationError("AMBIGUOUS_PROFILE", "Multiple profiles match the installed binaries.")
+    if allow_absent_client_version and not observed.client_version:
+        if not fingerprint_matches:
+            if not any(h["assembly_sha256"] == observed.assembly_sha256 for _, h, _ in parsed_headers):
+                raise ProfileValidationError("ASSEMBLY_HASH_MISMATCH", "Observed GameAssembly.dll SHA-256 does not match any profile.")
+            if not any(
+                h["assembly_sha256"] == observed.assembly_sha256
+                and h["metadata_sha256"] == observed.metadata_sha256
+                for _, h, _ in parsed_headers
+            ):
+                raise ProfileValidationError("METADATA_HASH_MISMATCH", "Observed global-metadata.dat SHA-256 does not match any profile.")
+            raise ProfileValidationError("PLAYER_HASH_MISMATCH", "Observed UnityPlayer.dll SHA-256 does not match any profile.")
+        base_matches = fingerprint_matches
+    else:
+        base_matches = [item for item in parsed_headers if item[1]["client_version"] == observed.client_version]
+        if not base_matches:
+            raise ProfileValidationError(
+                "UNKNOWN_CLIENT_VERSION",
+                f"No profile matches observed client_version '{observed.client_version}'.",
+            )
 
     if observed.provenance:
-        selected = [item for item in version_matches if item[1]["provenance"] == observed.provenance]
+        selected = [item for item in base_matches if item[1]["provenance"] == observed.provenance]
         if not selected:
             raise ProfileValidationError(
                 "PROVENANCE_MISMATCH",
                 f"No profile matches provenance '{observed.provenance}' for version '{observed.client_version}'.",
             )
     else:
-        selected = version_matches
+        selected = base_matches
 
     if len(selected) > 1:
         raise ProfileValidationError(
@@ -1057,6 +1071,32 @@ def _read_release(path: Path) -> Dict[str, Any]:
     return data
 
 
+def _iter_launcher_v2_dofus_releases(appdata: Path) -> List[Tuple[Path, str]]:
+    games_json = appdata / "zaap2/games.json"
+    if not games_json.is_file():
+        return []
+    out: List[Tuple[Path, str]] = []
+    try:
+        data = _read_release(games_json)
+        releases = data.get("gameReleases")
+        if isinstance(releases, dict):
+            for key, entry in releases.items():
+                if not isinstance(entry, dict) or not str(key).startswith("dofus/"):
+                    continue
+                loc = entry.get("installLocation")
+                ver = entry.get("installVersion")
+                if isinstance(loc, str) and loc:
+                    parsed_ver = ""
+                    if isinstance(ver, str):
+                        cand = ver.rsplit("_", 1)[-1]
+                        if VERSION_RE.fullmatch(cand):
+                            parsed_ver = cand
+                    out.append((Path(loc), parsed_ver))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
 def resolve_installed_client_root() -> Path:
     """Resolves the installed Dofus 3 root read-only without hardcoded user paths."""
     env_override = os.environ.get("DOFUS_CLIENT_ROOT")
@@ -1068,6 +1108,9 @@ def resolve_installed_client_root() -> Path:
 
     appdata = os.environ.get("APPDATA")
     if appdata:
+        for loc, _ in _iter_launcher_v2_dofus_releases(Path(appdata)):
+            if loc.is_dir():
+                return loc
         release_json = Path(appdata) / "zaap/repositories/production/dofus/dofus3/release.json"
         if release_json.is_file():
             try:
@@ -1197,12 +1240,22 @@ def read_installed_client_metadata(client_root: Path) -> Dict[str, str]:
     if not client_version:
         appdata = os.environ.get("APPDATA")
         if appdata:
+            for loc, ver in _iter_launcher_v2_dofus_releases(Path(appdata)):
+                try:
+                    if ver and loc.exists() and loc.samefile(client_root):
+                        client_version = ver
+                        break
+                except OSError:
+                    pass
+    if not client_version:
+        appdata = os.environ.get("APPDATA")
+        if appdata:
             release_json = Path(appdata) / "zaap/repositories/production/dofus/dofus3/release.json"
             if release_json.is_file():
                 try:
                     rel = _read_release(release_json)
                     loc = rel.get("location")
-                    if isinstance(loc, str) and loc and Path(loc).resolve() == client_root.resolve():
+                    if isinstance(loc, str) and loc and Path(loc).exists() and Path(loc).samefile(client_root):
                         ver = rel.get("version")
                         if isinstance(ver, str):
                             candidate_ver = ver.rsplit("_", 1)[-1]
