@@ -343,6 +343,7 @@ bool SecondaryCompositorBootstrap::DestroySecondaryCompositor(std::size_t slot_i
     relogin_wait_guards_[slot_index].Reset();
     population_[slot_index] = {};
     slot = {};
+    PruneExpiredCallbacks();
     if (!HasSecondarySlotSpawned() && live_asset_guard_.DeferredCount() > 0u) {
         PrepareLiveAnimatedAssets(true);
         PurgeDeferredAnimatedAssets(false);

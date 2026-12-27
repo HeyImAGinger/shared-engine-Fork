@@ -145,6 +145,8 @@ public:
         }
         return total;
     }
+    std::size_t PruneExpiredCallbacks() noexcept;
+    std::size_t TrackedDelegateEntryCount() const noexcept { return tracked_delegate_total_; }
     std::size_t TrackedUniTaskCount() const noexcept {
         std::lock_guard<std::mutex> lock(unitask_mutex_);
         return tracked_unitask_runners_.size();

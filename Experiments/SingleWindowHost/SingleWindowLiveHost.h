@@ -626,6 +626,17 @@ private:
             std::int64_t gc_heap_bytes = 0;
             std::int64_t gc_used_bytes = 0;
         };
+        struct HeapWindow {
+            std::uint64_t last_sample_ns = 0u;
+            std::int64_t minimum_bytes = -1;
+            std::size_t samples = 0u;
+
+            void Observe(std::int64_t used) noexcept {
+                if (used <= 0) return;
+                if (minimum_bytes < 0 || used < minimum_bytes) minimum_bytes = used;
+                ++samples;
+            }
+        } heap_window{};
         adapters::lifecycle::dofus::Il2CppGcProbe gc_probe{};
         adapters::lifecycle::dofus::UnityProfilerMemoryProbe unity_mem_probe{};
         adapters::lifecycle::dofus::UnityRuntimeTuningAdapter runtime_tuning{};

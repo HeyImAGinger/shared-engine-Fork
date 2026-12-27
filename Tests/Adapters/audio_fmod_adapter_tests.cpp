@@ -40,6 +40,7 @@ struct FakeFmodEnv {
     std::unordered_map<std::uintptr_t, void*> handles{};
     std::uintptr_t next_handle = 1u;
     std::size_t live_handles = 0u;
+    void* rejected_target = nullptr;
 
     int sys_obj_class = 1;
     std::int32_t manager_status = 0;
@@ -95,6 +96,7 @@ struct FakeFmodEnv {
         };
         b.gchandle_new = [](void* obj, bool) -> std::uintptr_t {
             auto* e = FakeFmodEnv::active;
+            if (obj == e->rejected_target) return 0u;
             const std::uintptr_t h = e->next_handle++;
             e->handles[h] = obj;
             ++e->live_handles;
@@ -357,6 +359,54 @@ void TestMuteFailureCanBeRetried() {
     REQUIRE(env.mute_calls == 2);
     REQUIRE(reg.Close(key) == CloseStatus::ClosedPhysically);
     backend.UnbindSessionSlot(1u);
+}
+
+void TestTrackDescriptorsFollowLastMusicOwner() {
+    FakeFmodEnv env;
+    FakeFmodEnv::active = &env;
+    AudioManagerFmodBackend backend(env.MakeBindings());
+    backend.SetContextCallbacks(env.MakeCallbacks());
+    const auto baseline = env.live_handles;
+    auto* ids = env.MakeStr(L"ids");
+    auto* values = env.MakeStr(L"values");
+    for (int cycle = 0; cycle < 20; ++cycle) {
+        ManagedAudioEventReference ref{env.MakeStr(L"track-" + std::to_wstring(cycle)), ids, values};
+        std::uint64_t one = 0, two = 0;
+        env.active_slot = 1u;
+        REQUIRE(backend.HandleTryCreateMusicInstance(0, &env.track_obj_0, &ref, 0u, &one, nullptr, nullptr));
+        env.active_slot = 2u;
+        REQUIRE(backend.HandleTryCreateMusicInstance(0, &env.track_obj_0, &ref, 0u, &two, nullptr, nullptr));
+        REQUIRE(env.live_handles == baseline + 3u);
+        REQUIRE(backend.HandleReleaseMusicInstance(one, nullptr, nullptr));
+        REQUIRE(backend.HandleReleaseMusicInstance(one, nullptr, nullptr));
+        REQUIRE(env.live_handles == baseline + 3u);
+        REQUIRE(backend.HandleRequestMusicInstanceStart(two, nullptr, nullptr));
+        if (cycle % 3 == 0) backend.UnbindSessionSlot(2u);
+        else if (cycle % 3 == 1) backend.HandleReleaseAllMusics(&env.track_obj_0, nullptr, nullptr);
+        else REQUIRE(backend.HandleReleaseMusicInstance(two, nullptr, nullptr));
+        REQUIRE(env.live_handles == baseline);
+        REQUIRE(!backend.HandleRequestMusicInstanceStart(two, nullptr, nullptr));
+    }
+}
+
+void TestPartialTrackPinFailure() {
+    FakeFmodEnv env;
+    FakeFmodEnv::active = &env;
+    AudioManagerFmodBackend backend(env.MakeBindings());
+    backend.SetContextCallbacks(env.MakeCallbacks());
+    env.active_slot = 1u;
+    const auto baseline = env.live_handles;
+    ManagedAudioEventReference ref{env.MakeStr(L"retry"), env.MakeStr(L"ids"), env.MakeStr(L"values")};
+    std::uint64_t instance = 9u;
+    env.rejected_target = ref.parameter_values;
+    REQUIRE(!backend.HandleTryCreateMusicInstance(1, &env.track_obj_1, &ref, 4u, &instance, nullptr, nullptr));
+    REQUIRE(instance == 0u);
+    REQUIRE(env.live_handles == baseline);
+    env.rejected_target = nullptr;
+    REQUIRE(backend.HandleTryCreateMusicInstance(1, &env.track_obj_1, &ref, 4u, &instance, nullptr, nullptr));
+    REQUIRE(env.live_handles == baseline + 3u);
+    REQUIRE(backend.HandleReleaseMusicInstance(instance, nullptr, nullptr));
+    REQUIRE(env.live_handles == baseline);
 }
 
 void TestMusicAmbienceArbitrationMixerReplayAnd20CycleEndurance() {
@@ -1402,6 +1452,8 @@ int main() {
     TestUnsupportedControlsAndFailedStart();
     TestMuteFailureCanBeRetried();
     TestSecondaryInitSharingReleaseGuardAndOneShotSuppression();
+    TestPartialTrackPinFailure();
+    TestTrackDescriptorsFollowLastMusicOwner();
     TestMusicAmbienceArbitrationMixerReplayAnd20CycleEndurance();
     TestManagedExceptionPropagationThroughAudioDetours();
     TestDeferredPostLateUpdateStartMusicNotBlockedInNeutralHost();

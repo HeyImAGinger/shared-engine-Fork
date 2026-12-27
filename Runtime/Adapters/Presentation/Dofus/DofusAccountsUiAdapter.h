@@ -205,7 +205,6 @@ private:
     // GameMenu button
     std::uintptr_t gamemenu_btn_gch_ = 0u;
     std::uintptr_t gamemenu_badge_lbl_gch_ = 0u;
-    std::uintptr_t gamemenu_anchor_gch_ = 0u;
     int last_badge_count_ = -1;
 
     // WidgetManager toggle

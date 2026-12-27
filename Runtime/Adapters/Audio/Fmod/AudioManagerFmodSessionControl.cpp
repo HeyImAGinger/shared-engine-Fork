@@ -133,22 +133,33 @@ core::audio::AudioTrackId AudioManagerFmodBackend::RegisterTrackDescriptor(
     const ManagedAudioEventReference& event_ref,
     std::uint16_t creation_flags) {
     const std::uint64_t key = HashTrackKey(track_index, event_ref);
-    if (track_catalog_.find(key) == track_catalog_.end()) {
-        TrackDescriptor desc{};
+    auto [it, inserted] = track_catalog_.try_emplace(key);
+    auto& desc = it->second;
+    if (inserted) {
         desc.track_index = track_index;
         desc.creation_flags = creation_flags;
-        if (event_ref.event_guid != nullptr) {
-            desc.event_guid_gchandle = bindings_.gchandle_new(event_ref.event_guid, false);
+        const auto pin = [this](void* target, std::uintptr_t& handle) {
+            if (!target) return true;
+            handle = bindings_.gchandle_new(target, false);
+            return handle != 0u;
+        };
+        if (!pin(event_ref.event_guid, desc.event_guid_gchandle) ||
+            !pin(event_ref.parameter_ids, desc.param_ids_gchandle) ||
+            !pin(event_ref.parameter_values, desc.param_values_gchandle)) {
+            FreeTrackHandles(desc);
+            track_catalog_.erase(it);
+            return {};
         }
-        if (event_ref.parameter_ids != nullptr) {
-            desc.param_ids_gchandle = bindings_.gchandle_new(event_ref.parameter_ids, false);
-        }
-        if (event_ref.parameter_values != nullptr) {
-            desc.param_values_gchandle = bindings_.gchandle_new(event_ref.parameter_values, false);
-        }
-        track_catalog_.emplace(key, desc);
     }
+    ++desc.users;
     return core::audio::AudioTrackId{key};
+}
+
+void AudioManagerFmodBackend::ReleaseTrackDescriptor(core::audio::AudioTrackId track) noexcept {
+    const auto it = track_catalog_.find(track.value);
+    if (it == track_catalog_.end() || --it->second.users != 0u) return;
+    FreeTrackHandles(it->second);
+    track_catalog_.erase(it);
 }
 
 std::int32_t AudioManagerFmodBackend::ResolveTrackIndexFromPointer(void* music_track) const noexcept {
@@ -459,6 +470,7 @@ void AudioManagerFmodBackend::UnbindSessionSlot(std::size_t slot_index) {
     }
     for (auto it = synthetic_music_.begin(); it != synthetic_music_.end();) {
         if (it->second.slot_index == slot_index) {
+            ReleaseTrackDescriptor(it->second.track_id);
             it = synthetic_music_.erase(it);
         } else {
             ++it;

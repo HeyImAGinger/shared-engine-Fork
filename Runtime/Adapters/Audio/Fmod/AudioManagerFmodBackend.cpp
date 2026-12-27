@@ -241,6 +241,12 @@ void AudioManagerFmodBackend::FreeHandle(std::uintptr_t& handle) noexcept {
     handle = 0u;
 }
 
+void AudioManagerFmodBackend::FreeTrackHandles(TrackDescriptor& desc) noexcept {
+    FreeHandle(desc.event_guid_gchandle);
+    FreeHandle(desc.param_ids_gchandle);
+    FreeHandle(desc.param_values_gchandle);
+}
+
 void AudioManagerFmodBackend::ReleaseAllHandles() noexcept {
     for (auto& slot : slots_) {
         for (auto& [k, entry] : slot.bus_volumes) {
@@ -261,9 +267,7 @@ void AudioManagerFmodBackend::ReleaseAllHandles() noexcept {
         slot = {};
     }
     for (auto& [id, desc] : track_catalog_) {
-        FreeHandle(desc.event_guid_gchandle);
-        FreeHandle(desc.param_ids_gchandle);
-        FreeHandle(desc.param_values_gchandle);
+        FreeTrackHandles(desc);
     }
     track_catalog_.clear();
     synthetic_music_.clear();

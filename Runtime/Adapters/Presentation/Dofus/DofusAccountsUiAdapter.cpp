@@ -132,6 +132,8 @@ void DofusAccountsUiAdapter::OnSessionClosed(
     core::sessions::SessionKey key,
     std::uint64_t now_ns) noexcept {
     if (!key.IsValid()) return;
+    // The last tab can close without another Tick to replace its mounted document.
+    if (mounted_owner_ == key) DetachFromActiveDocument();
     if (auto it = session_caches_.find(key); it != session_caches_.end()) {
         FreeGcHandle(b_, it->second.look_gch);
         FreeGcHandle(b_, it->second.char_select_look_gch);
@@ -175,7 +177,6 @@ void DofusAccountsUiAdapter::DetachFromActiveDocument() noexcept {
         FreeGcHandle(b_, gamemenu_btn_gch_);
     }
     FreeGcHandle(b_, gamemenu_badge_lbl_gch_);
-    FreeGcHandle(b_, gamemenu_anchor_gch_);
     last_badge_count_ = -1;
     if (widgetmgr_tog_gch_ != 0u) {
         if (void* tog = b_.gchandle_get_target(widgetmgr_tog_gch_)) RemoveFromParent(b_, tog);

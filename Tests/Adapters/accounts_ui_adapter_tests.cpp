@@ -44,6 +44,46 @@ struct AccountsUiAdapterProbe {
         CHECK(!IsTextInputFocusedInPanel(api, &leaf));
     }
 
+    static void CheckChildCountAllocations() {
+        DofusUiBindings api{};
+        static int boxes = 0;
+        static std::int32_t count = 3;
+        static auto getter = +[](void* node, const void*) -> std::int32_t {
+            return *static_cast<std::int32_t*>(node);
+        };
+        api.ve_get_child_count = &getter;
+        api.ve_cls = &count;
+        api.class_get_methods = [](void*, void** iter) -> const void* {
+            if (*iter) return nullptr;
+            return *iter = &getter;
+        };
+        api.method_get_name = [](const void*) { return "get_childCount"; };
+        api.method_get_param_count = [](const void*) -> std::uint32_t { return 0u; };
+        api.method_get_flags = [](const void*, std::uint32_t*) -> std::uint32_t { return 0u; };
+        api.method_get_return_type = [](const void*) -> const void* { return &count; };
+        api.class_from_type = [](const void*) -> void* { return &count; };
+        api.class_get_name = [](const void*) { return "Int32"; };
+        api.class_get_namespace = [](const void*) { return "System"; };
+        BindChildCount(api);
+        api.runtime_invoke = [](const void*, void* node, void**, void**) -> void* {
+            ++boxes;
+            return node;
+        };
+        api.object_unbox = [](void* boxed) -> void* { return boxed; };
+        for (int frame = 0; frame < 20; ++frame) {
+            for (int i = 0; i < 500; ++i) {
+                count = i % 17;
+                CHECK(GetChildCount(api, &count) == count);
+            }
+        }
+        CHECK(boxes == 0);
+        api.class_get_name = [](const void*) { return "Int64"; };
+        BindChildCount(api);
+        CHECK(!api.child_count);
+        CHECK(GetChildCount(api, &count) == count);
+        CHECK(boxes == 1);
+    }
+
     static void CheckDocumentNames() {
         DofusUiBindings api{};
         int token = 0;
@@ -308,6 +348,34 @@ struct AccountsUiAdapterProbe {
         CHECK(adapter.hits_.empty());
     }
 
+    static void CheckMountedDocumentRetirement() {
+        DofusAccountsUiAdapter adapter;
+        static int released = 0;
+        adapter.b_.gchandle_free = [](std::uintptr_t) { ++released; };
+        adapter.b_.gchandle_get_target = [](std::uintptr_t) -> void* { return nullptr; };
+        auto old = a;
+        auto current = a;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            ++current.generation.value;
+            adapter.mounted_owner_ = current;
+            adapter.active_doc_raw_ = &adapter;
+            adapter.gamemenu_btn_gch_ = 1u;
+            adapter.gamemenu_badge_lbl_gch_ = 2u;
+            adapter.widget_tabs_row_gch_ = 3u;
+            adapter.menu_grid_gch_ = 4u;
+            adapter.OnSessionClosed(old, 0u);
+            adapter.OnSessionClosed(b, 0u);
+            CHECK(released == 4 * cycle);
+            CHECK(adapter.mounted_owner_ == current);
+            adapter.OnSessionClosed(current, 0u);
+            adapter.OnSessionClosed(current, 0u);
+            CHECK(!adapter.mounted_owner_.IsValid());
+            CHECK(adapter.active_doc_raw_ == nullptr);
+            CHECK(released == 4 * (cycle + 1));
+            old = current;
+        }
+    }
+
     static void CheckTabRetirement() {
         DofusAccountsUiAdapter adapter;
         using Kind = DofusAccountsUiAdapter::HitKind;
@@ -375,10 +443,12 @@ int main() {
 #endif
     AccountsUiAdapterProbe::CheckPartialRebuild();
     AccountsUiAdapterProbe::CheckAmbiguousMethod();
+    AccountsUiAdapterProbe::CheckChildCountAllocations();
     AccountsUiAdapterProbe::CheckDocumentNames();
     AccountsUiAdapterProbe::CheckInheritedTextInput();
     AccountsUiAdapterProbe::CheckAmbiguousDocument();
     AccountsUiAdapterProbe::CheckInputRevocation();
+    AccountsUiAdapterProbe::CheckMountedDocumentRetirement();
     AccountsUiAdapterProbe::CheckTabRetirement();
     AccountsUiAdapterProbe::CheckMiddleClickOwnership();
     AccountsUiAdapterProbe::CheckMenuFingerprintStableAcrossLookRefresh();

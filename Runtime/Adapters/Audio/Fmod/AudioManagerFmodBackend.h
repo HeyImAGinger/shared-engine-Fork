@@ -305,6 +305,8 @@ public:
     void SetFocusedSlot(std::size_t slot_index);
     std::size_t PruneStoppedContinuousEvents();
     std::size_t TrackedContinuousEventCount() const noexcept { return tracked_continuous_events_.size(); }
+    std::size_t TrackDescriptorCount() const noexcept { return track_catalog_.size(); }
+    std::size_t SyntheticMusicCount() const noexcept { return synthetic_music_.size(); }
 
     AudioFmodStats InspectStats() const noexcept { return stats_; }
     std::string FormatLiveDiagnostics() const;
@@ -431,6 +433,8 @@ public:
 
 private:
     struct TrackDescriptor {
+        // Only synthetic instances may request another start. FMOD owns playback after start.
+        std::size_t users = 0u;
         std::int32_t track_index = 0;
         std::uint16_t creation_flags = 0u;
         std::uintptr_t event_guid_gchandle = 0u;
@@ -525,6 +529,8 @@ private:
     std::uint64_t HashTrackKey(
         std::int32_t track_index,
         const ManagedAudioEventReference& event_ref) const;
+    void FreeTrackHandles(TrackDescriptor& desc) noexcept;
+    void ReleaseTrackDescriptor(core::audio::AudioTrackId track) noexcept;
     core::audio::AudioTrackId RegisterTrackDescriptor(
         std::int32_t track_index,
         const ManagedAudioEventReference& event_ref,

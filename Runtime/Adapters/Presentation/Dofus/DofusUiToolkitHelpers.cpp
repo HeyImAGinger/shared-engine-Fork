@@ -195,6 +195,14 @@ std::string ReadIl2CppStringUtf8(const DofusUiBindings& b, void* str_obj) {
 
 std::int32_t GetChildCount(const DofusUiBindings& b, void* ve) noexcept {
     if (!ve || !b.ve_get_child_count) return 0;
+    // runtime_invoke boxes an Int32 for every visited element, including leaves.
+    if (b.child_count) {
+        try {
+            return b.child_count(ve, b.ve_get_child_count);
+        } catch (...) {
+            return 0;
+        }
+    }
     void* exc = nullptr;
     void* boxed = b.runtime_invoke(b.ve_get_child_count, ve, nullptr, &exc);
     std::int32_t cnt = 0;

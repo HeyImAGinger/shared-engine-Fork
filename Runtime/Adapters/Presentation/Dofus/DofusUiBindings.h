@@ -243,6 +243,7 @@ struct DofusUiBindings {
     const void* ipanel_get_focus_ctrl = nullptr;
     const void* focus_ctrl_get_focused = nullptr;
     const void* ve_get_child_count = nullptr;
+    std::int32_t (*child_count)(void*, const void*) = nullptr;
     const void* ve_element_at = nullptr;
     const void* ve_index_of = nullptr;
     const void* ve_get_style = nullptr;
@@ -429,6 +430,7 @@ struct MagneticSiblingInfo {
     void* sibling_window = nullptr;
 };
 
+void BindChildCount(DofusUiBindings& b) noexcept;
 bool ResolveDofusUiBindings(
     void* game_assembly_module,
     const DofusAccountsUiTargets& targets,

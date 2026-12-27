@@ -133,7 +133,6 @@ void DofusAccountsUiAdapter::EnsureGameMenuButton(
             if (btn && par && wrong_modal_parent) RemoveFromParent(b_, btn);
             FreeGcHandle(b_, gamemenu_btn_gch_);
             FreeGcHandle(b_, gamemenu_badge_lbl_gch_);
-            FreeGcHandle(b_, gamemenu_anchor_gch_);
             last_badge_count_ = -1;
         }
     }
@@ -260,7 +259,6 @@ void DofusAccountsUiAdapter::EnsureGameMenuButton(
         }
         InsertChild(b_, bar, std::max<std::int32_t>(0, insert_idx), btn);
         gamemenu_btn_gch_ = b_.gchandle_new(btn, false);
-        gamemenu_anchor_gch_ = b_.gchandle_new(anchor, false);
     } else if (gamemenu_badge_lbl_gch_ != 0u && last_badge_count_ != connected_count) {
         if (void* lbl = b_.gchandle_get_target(gamemenu_badge_lbl_gch_)) {
             const void* set_txt = (b_.dofus_label_set_text && b_.dofus_label_cls &&

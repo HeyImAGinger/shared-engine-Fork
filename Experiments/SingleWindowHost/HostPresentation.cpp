@@ -98,6 +98,15 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
         perf_.host_start_ts_ns = now_ns;
         perf_.last_heartbeat_ts_ns = now_ns;
         perf_.last_map_stall_ns = 0u;
+        perf_.heap_window = {};
+    }
+
+    // One point per heartbeat can land anywhere in the collector's allocation cycle.
+    auto& heap = perf_.heap_window;
+    if (!heap.last_sample_ns || now_ns < heap.last_sample_ns ||
+        now_ns - heap.last_sample_ns >= 1'000'000'000ull) {
+        heap.last_sample_ns = now_ns;
+        heap.Observe(perf_.gc_probe.UsedBytes());
     }
 
     using MapLoads = adapters::sessions::dofus::SecondaryCompositorBootstrap::MapLoadActivity;
@@ -184,6 +193,8 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
         (now_ns - perf_.last_heartbeat_ts_ns) >= kPerfHeartbeatIntervalNs) {
         perf_.last_heartbeat_ts_ns = now_ns;
         EmitPerfHeartbeat(now_ns, live_accounts);
+        heap = {};
+        heap.last_sample_ns = now_ns;
     }
 }
 
@@ -216,6 +227,8 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
     std::uint64_t anim_protected = 0u;
     std::uint64_t anim_released = 0u;
     std::size_t skins_pending = 0u;
+    std::size_t expired_callbacks = 0u;
+    std::size_t delegate_entries = 0u;
     std::size_t unitask_live = 0u;
     std::size_t delegate_live = 0u;
     std::size_t tween_live = 0u;
@@ -232,6 +245,8 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
         anim_protected = ar.live_assets_protected;
         anim_released = ar.deferred_assets_released;
         skins_pending = secondary_bootstrap_->PendingDeferredSkinsCount();
+        expired_callbacks = secondary_bootstrap_->PruneExpiredCallbacks();
+        delegate_entries = secondary_bootstrap_->TrackedDelegateEntryCount();
         unitask_live = secondary_bootstrap_->TrackedUniTaskCount();
         delegate_live = secondary_bootstrap_->TrackedDelegateCount();
         tween_live = secondary_bootstrap_->TrackedTweenCount();
@@ -247,13 +262,19 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
     auto to_mb = [](std::int64_t b) noexcept -> double {
         return b >= 0 ? static_cast<double>(b) / (1024.0 * 1024.0) : -1.0;
     };
-    char buf[1024]{};
+    std::size_t hidden_handles = 0u;
+    for (std::size_t i = 0; i < kMaxSlots; ++i) {
+        const auto& view = ViewAt(i);
+        hidden_handles += view.hidden_roots.size() + view.hidden_visuals.size() + view.paused_inputs.size();
+    }
+    char buf[2048]{};
     int len = std::snprintf(
         buf, sizeof(buf),
         "perf_heartbeat uptime_s=%llu accounts=%zu rss_mb=%.1f private_mb=%.1f "
         "gc_heap_mb=%.1f gc_used_mb=%.1f fmod_tracked=%zu fmod_pruned=%llu "
         "anim_deferred=%zu anim_protected=%llu anim_released=%llu skins_pending=%zu "
-        "unitask_live=%zu delegate_live=%zu tween_live=%zu "
+        "unitask_live=%zu delegate_live=%zu tween_live=%zu expired_callbacks=%zu delegate_entries=%zu "
+        "gc_min_mb=%.1f gc_samples=%zu fmod_tracks=%zu fmod_instances=%zu hidden_handles=%zu "
         "fps_live=%d fps_desired=%d fps_auth=%d fps_sup=%llu fps_rst=%llu",
         static_cast<unsigned long long>(uptime_s),
         live_accounts,
@@ -270,6 +291,13 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
         unitask_live,
         delegate_live,
         tween_live,
+        expired_callbacks,
+        delegate_entries,
+        to_mb(perf_.heap_window.minimum_bytes),
+        perf_.heap_window.samples,
+        owned_audio_backend_ ? owned_audio_backend_->TrackDescriptorCount() : std::size_t{0},
+        owned_audio_backend_ ? owned_audio_backend_->SyntheticMusicCount() : std::size_t{0},
+        hidden_handles,
         fps_live,
         fps_desired,
         fps_auth ? 1 : 0,

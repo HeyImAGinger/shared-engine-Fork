@@ -1816,6 +1816,40 @@ void TestAsyncCallbackIndexedTrackingReflectionCacheAndAddressReuse() {
             boot.HandleTweenDespawn(tweens[i], true, [](void*, bool, const void*) {}, nullptr);
         }
 
+        // A quiet host may never reach the next growth threshold after a collection.
+        void* survivor = env.MakeObj(&env.cls_other, "survivor");
+        const auto token = boot.EnterBusContext(bus_2);
+        boot.HandleUniTaskSetStateMachine(nullptr, &survivor, nullptr, nullptr);
+        boot.LeaveContext(token);
+        const auto baseline = env.live_handle_count;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            void* runner = env.MakeObj(&env.cls_other, "expired");
+            auto* list = env.MakeObj(&env.cls_other, "list");
+            auto* action = env.MakeObj(&env.cls_other, "action");
+            auto* tween = env.MakeObj(&env.cls_other, "tween");
+            const auto context = boot.EnterBusContext(bus_1);
+            boot.HandleUniTaskSetStateMachine(nullptr, &runner, nullptr, nullptr);
+            boot.HandleDelegateListAdd(list, action, nullptr, nullptr);
+            boot.HandleTweenAddActive(tween, nullptr, nullptr);
+            boot.LeaveContext(context);
+            REQUIRE(env.live_handle_count == baseline + 4u);
+            for (auto& [id, target] : env.gc_handles) {
+                if (target == runner || target == action || target == tween) target = nullptr;
+            }
+            REQUIRE(boot.DestroySecondaryCompositor(1u));
+            REQUIRE(boot.TrackedUniTaskCount() == 1u);
+            REQUIRE(boot.TrackedDelegateCount() == 0u);
+            REQUIRE(boot.TrackedTweenCount() == 0u);
+            boot.HandleUniTaskRun(survivor, [](void*, const void*) {
+                s_cnt->last_fallback_slot = s_cnt->boot->ActiveContextSlot();
+            }, nullptr);
+            REQUIRE(cnt.last_fallback_slot == 2u);
+            env.next_secondary_bus = bus_1;
+            REQUIRE(boot.SpawnSecondaryCompositor(1u, b1, &err));
+            REQUIRE(env.live_handle_count == baseline);
+        }
+        boot.HandleUniTaskReturn(survivor, nullptr, nullptr);
+
         REQUIRE(boot.DestroySecondaryCompositor(1u));
         REQUIRE(boot.DestroySecondaryCompositor(2u));
     }

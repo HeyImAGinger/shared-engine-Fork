@@ -2034,7 +2034,12 @@ struct HostLifetimeTest {
         // At +300 s and +600 s: emits one perf_heartbeat line each.
         host.RunPeriodicMaintenance(310ull * kSec, 3u);
         REQUIRE(host.perf_.heartbeats_logged == 1u);
+        host.perf_.heap_window.Observe(30 * 1024 * 1024);
+        host.perf_.heap_window.Observe(12 * 1024 * 1024);
+        host.perf_.heap_window.Observe(0);
+        host.perf_.heap_window.Observe(18 * 1024 * 1024);
         host.RunPeriodicMaintenance(610ull * kSec, 5u);
+        REQUIRE(host.perf_.heap_window.samples == 0u);
         REQUIRE(host.perf_.heartbeats_logged == 2u);
 
         host.LogShutdownMemorySummary();
@@ -2064,6 +2069,10 @@ struct HostLifetimeTest {
 
         REQUIRE(content.find("perf_heartbeat uptime_s=300 accounts=3") != std::string::npos);
         REQUIRE(content.find("perf_heartbeat uptime_s=600 accounts=5") != std::string::npos);
+        REQUIRE(content.find("expired_callbacks=0 delegate_entries=0") != std::string::npos);
+        REQUIRE(content.find("gc_min_mb=-1.0 gc_samples=0") != std::string::npos);
+        REQUIRE(content.find("gc_min_mb=12.0 gc_samples=3") != std::string::npos);
+        REQUIRE(content.find("fmod_tracks=0 fmod_instances=0 hidden_handles=0") != std::string::npos);
         REQUIRE(content.find("perf_memory_shutdown ") != std::string::npos);
         REQUIRE(content.find("heartbeats=2") != std::string::npos);
         REQUIRE(content.find("session=rejected slot=1") != std::string::npos);

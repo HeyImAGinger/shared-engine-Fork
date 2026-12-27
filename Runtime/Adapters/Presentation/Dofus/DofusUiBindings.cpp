@@ -60,6 +60,25 @@ const void* FindMethodInHierarchy(
     return FindUniqueMethod(b, cls, name, nargs, true);
 }
 
+void BindChildCount(DofusUiBindings& b) noexcept {
+    b.child_count = nullptr;
+    const auto* getter = b.ve_get_child_count;
+    if (!getter || !b.method_get_return_type || !b.method_get_flags || !b.class_from_type ||
+        !b.class_get_namespace || !b.class_get_name ||
+        FindUniqueMethod(b, b.ve_cls, "get_childCount", 0, false) != getter) return;
+    constexpr std::uint32_t kStatic = 0x0010u;
+    std::uint32_t flags = 0u;
+    if ((b.method_get_flags(getter, &flags) & kStatic) != 0u) return;
+    const auto* type = b.method_get_return_type(getter);
+    auto* cls = type ? b.class_from_type(type) : nullptr;
+    if (!cls) return;
+    const char* ns = b.class_get_namespace(cls);
+    const char* name = b.class_get_name(cls);
+    if (!ns || !name || std::strcmp(ns, "System") || std::strcmp(name, "Int32")) return;
+    // Use the same IL2CPP method entry as the compositor's VisualElement reader.
+    std::memcpy(&b.child_count, getter, sizeof(b.child_count));
+}
+
 bool ResolveDofusUiBindings(
     void* game_assembly_module,
     const DofusAccountsUiTargets& targets,
@@ -261,6 +280,7 @@ bool ResolveDofusUiBindings(
         b.focus_ctrl_get_focused = b.class_get_method(b.focus_ctrl_cls, "get_focusedElement", 0);
     }
     b.ve_get_child_count = b.class_get_method(b.ve_cls, "get_childCount", 0);
+    BindChildCount(b);
     b.ve_element_at = b.class_get_method(b.ve_cls, "ElementAt", 1);
     b.ve_index_of = b.class_get_method(b.ve_cls, "IndexOf", 1);
     b.ve_get_style = b.class_get_method(b.ve_cls, "get_style", 0);

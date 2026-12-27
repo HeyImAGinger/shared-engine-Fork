@@ -56,6 +56,22 @@ std::uintptr_t SecondaryCompositorBootstrap::AllocCallbackTrackingHandle(void* o
     return 0u;
 }
 
+std::size_t SecondaryCompositorBootstrap::PruneExpiredCallbacks() noexcept {
+    if (!resolved_ || !IsCurrentThreadMain()) return 0u;
+
+    // Live callbacks from retired generations must remain identifiable until dispatch.
+    // Only the loss of a weak target proves that the registration can be discarded.
+    const auto before = tracked_delegate_total_ + tracked_tweens_.size();
+    PruneDeadTrackedDelegateCallbacks();
+    PruneDeadTrackedTweens();
+    const auto removed = before - tracked_delegate_total_ - tracked_tweens_.size();
+
+    std::lock_guard<std::mutex> lock(unitask_mutex_);
+    const auto runners = tracked_unitask_runners_.size();
+    PruneDeadTrackedUniTaskRunnersLocked();
+    return removed + (runners - tracked_unitask_runners_.size());
+}
+
 void SecondaryCompositorBootstrap::PruneDeadTrackedDelegateCallbacks() noexcept {
     std::size_t live_total = 0u;
     for (auto it = tracked_delegate_callbacks_.begin(); it != tracked_delegate_callbacks_.end();) {

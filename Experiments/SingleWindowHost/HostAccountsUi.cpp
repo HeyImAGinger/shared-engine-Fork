@@ -94,7 +94,11 @@ void SingleWindowLiveHost::CloseAccount(std::size_t index) {
         host_composition_->FrameCoordinator().SetFocusedSession(std::nullopt);
     }
     if (accounts_ui_adapter_) {
+        auto* context = secondary_bootstrap_.get();
+        adapters::sessions::dofus::ScopedContextGuard closing_context(
+            context, context ? context->EnterSlotContext(index) : 0u);
         accounts_ui_adapter_->OnSessionClosed(closing_key, 0u);
+        if (accounts_ui_mounted_slot_ == index) accounts_ui_mounted_slot_ = 0u;
     }
     if (owned_audio_backend_) {
         owned_audio_backend_->UnbindSessionSlot(index);

@@ -439,7 +439,17 @@ bool AudioManagerFmodBackend::HandleTryCreateMusicInstance(
         RegisterTrackDescriptor(track_index, *event_ref, creation_flags);
     const std::uint32_t seq = next_synthetic_music_seq_++;
     const std::uint64_t synthetic = PackMusicInstance(track_index, kSyntheticMusicBit | (seq & 0x3FFFFFFFu));
-    synthetic_music_.emplace(synthetic, SyntheticMusicRecord{slot, track_index, track_id});
+    try {
+        if (!track_id.IsValid() ||
+            !synthetic_music_.emplace(synthetic, SyntheticMusicRecord{slot, track_index, track_id}).second) {
+            ReleaseTrackDescriptor(track_id);
+            if (out_music_instance) *out_music_instance = 0u;
+            return false;
+        }
+    } catch (...) {
+        ReleaseTrackDescriptor(track_id);
+        throw;
+    }
     if (out_music_instance != nullptr) {
         *out_music_instance = synthetic;
     }
@@ -477,6 +487,7 @@ bool AudioManagerFmodBackend::HandleReleaseMusicInstance(
                 return true;
             }
             const SyntheticMusicRecord rec = it->second;
+            ReleaseTrackDescriptor(rec.track_id);
             synthetic_music_.erase(it);
             if (rec.slot_index < kMaxSlots) {
                 auto& slot = slots_[rec.slot_index];
@@ -510,6 +521,7 @@ void AudioManagerFmodBackend::HandleReleaseAllMusics(
                 for (auto it = synthetic_music_.begin(); it != synthetic_music_.end();) {
                     if (it->second.slot_index == slot &&
                         (track_index < 0 || it->second.track_index == track_index)) {
+                        ReleaseTrackDescriptor(it->second.track_id);
                         it = synthetic_music_.erase(it);
                     } else {
                         ++it;
