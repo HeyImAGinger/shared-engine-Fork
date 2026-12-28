@@ -373,6 +373,11 @@ std::string BuildSymbolsJson(const FixtureSpec& spec) {
        << "    \"session.options.type\": {\"target\": \"sym_opts\", \"kind\": \"type\"}";
     for (const auto& ui : kSemanticSymbolSpecs) {
         const auto key = ui.canonical_name;
+        if (key.substr(0, 21) == "session.addressables.") {
+            os << ",\n    \"" << key << "\": {\"target\": \"fixture_" << key
+               << "\", \"kind\": \"field\", \"owner_type\": \"FixtureProvider\"}";
+            continue;
+        }
         if (key.substr(0, 3) != "ui.") continue;
         const auto parent = key.substr(0, key.rfind('.'));
         const char* kind = ui.expected_kind == SymbolKind::Method ? "method" :
@@ -550,6 +555,10 @@ void TestValidProfileAndBootstrapIntegration() {
            "Declared + backed optional ProfilerRecorderCounters admitted");
     Expect(loaded.profile->Symbols().BoundCount() == kSemanticSymbolCount,
            "All semantic keys bound in immutable catalog");
+    const auto resources = BuildSecondaryCompositorTargetSymbols(*loaded.profile).addressable_fields;
+    Expect(resources.Complete() && resources.status == "fixture_session.addressables.status_field" &&
+               resources.request == "fixture_session.addressables.request_field",
+           "Addressables field names come from the validated host profile");
     const auto ui = BuildAccountsUiTargetSymbols(*loaded.profile);
     Expect(ui.elements.party_toggle == "fixture_ui.element.party_toggle" &&
                ui.right_button_field == "fixture_ui.header_widget.right_button_field" &&
@@ -793,6 +802,26 @@ void TestCatalogIntegrityAndAmbiguity() {
         req.observed = MakeObservedFromSpec(spec);
         Expect(loader.LoadOnce(req).status == ProfileLoadStatus::InvalidSymbolCatalog,
                "Wrong declaring type or malformed document selector rejected despite valid digest");
+    }
+
+    for (bool omit : {true, false}) {
+        TempDirGuard dir("invalid_addressable_owner");
+        const auto root = dir.path / spec.client_version;
+        auto symbols = BuildSymbolsJson(spec);
+        const auto key = symbols.find("session.addressables.status_field");
+        const std::string owner = ", \"owner_type\": \"FixtureProvider\"";
+        const auto pos = symbols.find(owner, key);
+        Expect(pos != std::string::npos, "Fixture includes the status declaring type");
+        if (pos == std::string::npos) continue;
+        symbols.replace(pos, owner.size(), omit ? "" : ", \"owner_type\": \"\"");
+        WriteTextFile(root / spec.symbols_file, symbols);
+        WriteTextFile(root / "profile.json", BuildProfileJson(spec, ComputeSha256Hex(symbols)));
+        ProfileLoader loader;
+        ProfileLoadRequest req{};
+        req.profiles_root = dir.path;
+        req.observed = MakeObservedFromSpec(spec);
+        Expect(loader.LoadOnce(req).status == ProfileLoadStatus::InvalidSymbolCatalog,
+               "Missing or empty Addressables declaring type rejected despite valid digest");
     }
 
     // Missing symbols.json.

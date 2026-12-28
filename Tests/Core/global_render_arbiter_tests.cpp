@@ -410,16 +410,82 @@ void TestMapLoadMaintenance() {
            "Active maps defer the periodic unload");
     Expect(periodic.Poll(603 * sec, 0, true).unload == Unload::None,
            "Booting still defers a periodic unload after a map completes");
+    Expect(periodic.Poll(617 * sec, 0, false).unload == Unload::None,
+           "A startup deferral retains its full grace interval");
     Expect(periodic.Poll(618 * sec, 0, false).unload == Unload::RunPeriodicUnload,
            "The deferred unload resumes after the startup grace period");
 
     RuntimeMaintenancePolicy partial;
+    RuntimeMaintenancePolicy booting;
+    booting.Poll(sec, 0, false);
+    booting.ScheduleCloseCleanup(2 * sec);
+    const auto busy = booting.Poll(62 * sec, 0, true);
+    Expect(busy.unload == Unload::None && busy.purge == AssetPurge::None,
+           "A pending session startup must protect assets from another slot's close and sweep");
+    Expect(booting.Poll(63 * sec, 0, false).unload == Unload::RunCloseUnload,
+           "The deferred close must still execute once startup finishes");
+    RuntimeMaintenancePolicy shared;
+    shared.Poll(sec, 0, false);
+    int probes = 0;
+    auto active = [&] { ++probes; return false; };
+    for (std::uint64_t cycle = 0; cycle < 20; ++cycle) {
+        const auto t = (2 + 610 * cycle) * sec;
+        shared.ScheduleCloseCleanup(t);
+        const auto blocked = shared.Poll(t + 600 * sec, 0, false, active);
+        Expect(blocked.purge == AssetPurge::None && blocked.unload == Unload::None,
+               "An outstanding provider blocks cleanup even between map loads");
+        shared.Poll(t + 600 * sec + 1, 0, false, active);
+        Expect(probes == static_cast<int>(cycle + 1), "Avoid per-frame cache walks while blocked");
+        Expect(shared.Poll(t + 601 * sec, 0, false).unload == Unload::RunCloseUnload,
+               "Close request survives resource contention");
+        Expect(shared.Poll(t + 604 * sec, 0, false, [] { return false; }).unload == Unload::None,
+               "A pending unload prevents a trim");
+        Expect(shared.Poll(t + 605 * sec, 0, false).unload == Unload::RunCloseWorkingSetTrim,
+               "Trim follows completion exactly once");
+    }
     const auto writes = partial.ResolveBudget(BudgetAction::ApplyIdle, {std::nullopt, 0});
     Expect(!writes.upload_ms && writes.priority == 1, "Missing bindings remain untouched");
     const auto restore = partial.ResolveBudget(BudgetAction::Restore, {std::nullopt, 1});
     Expect(!restore.upload_ms && restore.priority == 0, "Zero is a valid saved priority");
     Expect(!partial.ResolveBudget(BudgetAction::Restore, {1, 1}).priority,
            "A restored setting cannot be replayed into another session");
+
+    // Continuous background provider traffic must not starve sprite/animation sweeps forever,
+    // while still keeping Resources.UnloadUnusedAssets deferred. Active unloads or an
+    // unavailable probe (Blocked) must NEVER be bypassed by the anti-starvation cap.
+    Expect(kPinnedAsyncUploadBufferSizeMb == 64, "Pinned async upload ring buffer stays bounded at 64 MiB");
+    RuntimeMaintenancePolicy starved;
+    starved.Poll(sec, 0, false);
+    auto busy_providers = [] { return ResourceIdleState::BusyProviders; };
+    auto hard_blocked = [] { return ResourceIdleState::Blocked; };
+    const auto first_defer = starved.Poll(61 * sec, 0, false, busy_providers);
+    Expect(first_defer.purge == AssetPurge::None && first_defer.unload == Unload::None,
+           "Initial busy provider defers scheduled purge");
+    const auto before_cap = starved.Poll(61 * sec + kMaxPurgeResourceDeferralNs - sec, 0, false, busy_providers);
+    Expect(before_cap.purge == AssetPurge::None && before_cap.unload == Unload::None,
+           "Purge remains deferred before anti-starvation cap");
+    const auto at_cap = starved.Poll(61 * sec + kMaxPurgeResourceDeferralNs, 0, false, busy_providers);
+    Expect(at_cap.purge == AssetPurge::Scheduled && at_cap.unload == Unload::None,
+           "Anti-starvation cap allows scheduled purge without triggering UnloadUnusedAssets");
+
+    RuntimeMaintenancePolicy blocked_policy;
+    blocked_policy.Poll(sec, 0, false);
+    Expect(blocked_policy.Poll(61 * sec, 0, false, hard_blocked).purge == AssetPurge::None,
+           "Blocked state defers scheduled purge");
+    Expect(blocked_policy.Poll(61 * sec + kMaxPurgeResourceDeferralNs * 2u, 0, false, hard_blocked).purge ==
+               AssetPurge::None,
+           "Blocked state (unloading or unavailable probe) never triggers forced purge");
+    // Transitioning from BusyProviders to Blocked resets the anti-starvation timer.
+    RuntimeMaintenancePolicy reset_on_block;
+    reset_on_block.Poll(sec, 0, false);
+    Expect(reset_on_block.Poll(61 * sec, 0, false, busy_providers).purge == AssetPurge::None,
+           "Start busy-provider deferral window");
+    Expect(reset_on_block.Poll(61 * sec + kMaxPurgeResourceDeferralNs - sec, 0, false, hard_blocked).purge ==
+               AssetPurge::None,
+           "Entering Blocked resets anti-starvation window");
+    Expect(reset_on_block.Poll(61 * sec + kMaxPurgeResourceDeferralNs, 0, false, busy_providers).purge ==
+               AssetPurge::None,
+           "Resuming BusyProviders after Blocked requires a fresh deferral window");
 }
 
 void TestAnimatorPacingAndWorkerScaling() {

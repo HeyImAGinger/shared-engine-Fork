@@ -56,6 +56,47 @@ std::uintptr_t SecondaryCompositorBootstrap::AllocCallbackTrackingHandle(void* o
     return 0u;
 }
 
+SecondaryCompositorBootstrap::RetentionSnapshot
+SecondaryCompositorBootstrap::InspectRetention() const noexcept {
+    RetentionSnapshot result{};
+    if (!resolved_ || !IsCurrentThreadMain() || !bindings_.gchandle_get_target) return result;
+    result.available = true;
+    result.weak_tracking = bindings_.new_weak_handle != nullptr;
+    for (std::size_t i = 1; i < kMaxSlots; ++i) {
+        if (slots_[i].spawned) result.generations[i] = slots_[i].generation;
+        for (const auto& ref : slots_[i].static_ref_slots) {
+            if (ref.gchandle) ++result.static_handles[i];
+        }
+    }
+
+    // Mirror dispatch ownership without pruning, retaining targets or changing routing statistics.
+    auto classify = [&](const auto& entry, bool alive) -> CallbackCounts& {
+        if (!alive) return result.expired;
+        const auto slot = entry.owner_slot;
+        if (slot == 0) return result.current[0];
+        if (slot >= kMaxSlots || !entry.owner_generation ||
+            result.generations[slot] != entry.owner_generation) return result.retired;
+        return result.current[slot];
+    };
+    for (const auto& [list, bucket] : tracked_delegate_callbacks_) {
+        result.delegate_capacity += bucket.capacity();
+        for (const auto& entry : bucket) {
+            ++classify(entry, ResolveHandle(entry.weak_list) == list &&
+                              ResolveHandle(entry.weak_action) != nullptr).delegates;
+        }
+    }
+    for (const auto& [tween, entry] : tracked_tweens_) {
+        ++classify(entry, ResolveHandle(entry.weak_tween) == tween).tweens;
+    }
+    {
+        std::lock_guard<std::mutex> lock(unitask_mutex_);
+        for (const auto& [runner, entry] : tracked_unitask_runners_) {
+            ++classify(entry, ResolveHandle(entry.weak_runner) == runner).runners;
+        }
+    }
+    return result;
+}
+
 std::size_t SecondaryCompositorBootstrap::PruneExpiredCallbacks() noexcept {
     if (!resolved_ || !IsCurrentThreadMain()) return 0u;
 
@@ -126,7 +167,8 @@ void SecondaryCompositorBootstrap::TrackDelegateListCallback(
     if (delegate_list == nullptr || action_delegate == nullptr) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
+    const bool sample = ((++delegate_timing_samples_) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (tracked_delegate_total_ >= delegate_prune_threshold_) {
         PruneDeadTrackedDelegateCallbacks();
     }
@@ -157,9 +199,11 @@ void SecondaryCompositorBootstrap::TrackDelegateListCallback(
     if (tracked_delegate_total_ > context_switch_profile_.delegate_max_tracked) {
         context_switch_profile_.delegate_max_tracked = tracked_delegate_total_;
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.delegate_track_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        context_switch_profile_.delegate_track_wall_ns += 64ull * static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
 }
 
 void SecondaryCompositorBootstrap::UntrackDelegateListCallback(
@@ -168,7 +212,8 @@ void SecondaryCompositorBootstrap::UntrackDelegateListCallback(
     if (delegate_list == nullptr || action_delegate == nullptr) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
+    const bool sample = ((++delegate_timing_samples_) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto it = tracked_delegate_callbacks_.find(delegate_list);
     if (it != tracked_delegate_callbacks_.end()) {
         auto& bucket = it->second;
@@ -203,16 +248,19 @@ void SecondaryCompositorBootstrap::UntrackDelegateListCallback(
             tracked_delegate_callbacks_.erase(it);
         }
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.delegate_track_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        context_switch_profile_.delegate_track_wall_ns += 64ull * static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
 }
 
 void SecondaryCompositorBootstrap::UntrackDelegateListAll(void* delegate_list) noexcept {
     if (delegate_list == nullptr) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
+    const bool sample = ((++delegate_timing_samples_) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto it = tracked_delegate_callbacks_.find(delegate_list);
     if (it != tracked_delegate_callbacks_.end()) {
         const std::size_t count = it->second.size();
@@ -224,9 +272,11 @@ void SecondaryCompositorBootstrap::UntrackDelegateListAll(void* delegate_list) n
             tracked_delegate_total_ >= count ? (tracked_delegate_total_ - count) : 0u;
         tracked_delegate_callbacks_.erase(it);
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.delegate_track_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        context_switch_profile_.delegate_track_wall_ns += 64ull * static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
 }
 
 SecondaryCompositorBootstrap::ResolvedCallbackOwner
@@ -396,10 +446,14 @@ void SecondaryCompositorBootstrap::HandleAsyncOpInvokeCompletionEvent(
         return;
     }
 
-    const auto resolve_start = std::chrono::steady_clock::now();
+    ++async_callback_stats_.completion_events;
+    const bool sample_resolve = (async_callback_stats_.completion_events & 63u) == 0u;
+    const auto resolve_start =
+        sample_resolve ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto record_resolve_time = [&]() noexcept {
+        if (!sample_resolve) return;
         const auto elapsed = std::chrono::steady_clock::now() - resolve_start;
-        context_switch_profile_.delegate_resolve_wall_ns += static_cast<std::uint64_t>(
+        context_switch_profile_.delegate_resolve_wall_ns += 64ull * static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
     };
 
@@ -984,49 +1038,53 @@ void SecondaryCompositorBootstrap::TrackUniTaskRunner(
     if (runner == nullptr) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lock(unitask_mutex_);
-        if (tracked_unitask_runners_.size() >= unitask_prune_threshold_) {
-            PruneDeadTrackedUniTaskRunnersLocked();
-        }
-        auto it = tracked_unitask_runners_.find(runner);
-        if (it != tracked_unitask_runners_.end()) {
-            if (owner_slot == 0u) {
-                FreeHandle(it->second.weak_runner);
+    const bool sample = (unitask_timing_samples_.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::lock_guard<std::mutex> lock(unitask_mutex_);
+    if (tracked_unitask_runners_.size() >= unitask_prune_threshold_) {
+        PruneDeadTrackedUniTaskRunnersLocked();
+    }
+    auto it = tracked_unitask_runners_.find(runner);
+    if (it != tracked_unitask_runners_.end()) {
+        if (owner_slot == 0u) {
+            FreeHandle(it->second.weak_runner);
+            tracked_unitask_runners_.erase(it);
+        } else if (ResolveHandle(it->second.weak_runner) == runner) {
+            it->second.owner_slot = owner_slot;
+            it->second.owner_generation = owner_generation;
+        } else {
+            FreeHandle(it->second.weak_runner);
+            const std::uintptr_t weak = AllocCallbackTrackingHandle(runner);
+            if (weak == 0u) {
                 tracked_unitask_runners_.erase(it);
-            } else if (ResolveHandle(it->second.weak_runner) == runner) {
-                it->second.owner_slot = owner_slot;
-                it->second.owner_generation = owner_generation;
             } else {
-                FreeHandle(it->second.weak_runner);
-                const std::uintptr_t weak = AllocCallbackTrackingHandle(runner);
-                if (weak == 0u) {
-                    tracked_unitask_runners_.erase(it);
-                } else {
-                    it->second = {weak, owner_slot, owner_generation};
-                }
-            }
-        } else if (owner_slot != 0u) {
-            if (const std::uintptr_t weak = AllocCallbackTrackingHandle(runner); weak != 0u) {
-                tracked_unitask_runners_.emplace(
-                    runner, TrackedUniTaskRunner{weak, owner_slot, owner_generation});
+                it->second = {weak, owner_slot, owner_generation};
             }
         }
-        if (tracked_unitask_runners_.size() > context_switch_profile_.unitask_max_tracked) {
-            context_switch_profile_.unitask_max_tracked = tracked_unitask_runners_.size();
+    } else if (owner_slot != 0u) {
+        if (const std::uintptr_t weak = AllocCallbackTrackingHandle(runner); weak != 0u) {
+            tracked_unitask_runners_.emplace(
+                runner, TrackedUniTaskRunner{weak, owner_slot, owner_generation});
         }
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.unitask_track_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (tracked_unitask_runners_.size() > context_switch_profile_.unitask_max_tracked) {
+        context_switch_profile_.unitask_max_tracked = tracked_unitask_runners_.size();
+    }
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        context_switch_profile_.unitask_track_wall_ns += 64ull * static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
 }
 
 void SecondaryCompositorBootstrap::UntrackUniTaskRunner(void* runner) noexcept {
     if (runner == nullptr) {
         return;
     }
-    const auto start = std::chrono::steady_clock::now();
+    // UntrackUniTaskRunner runs on both main and worker threads; avoid touching
+    // context_switch_profile_ from worker threads by accumulating into an atomic counter.
+    const bool sample = (unitask_timing_samples_.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
         std::lock_guard<std::mutex> lock(unitask_mutex_);
         if (auto it = tracked_unitask_runners_.find(runner); it != tracked_unitask_runners_.end()) {
@@ -1034,9 +1092,13 @@ void SecondaryCompositorBootstrap::UntrackUniTaskRunner(void* runner) noexcept {
             tracked_unitask_runners_.erase(it);
         }
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.unitask_untrack_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        unitask_untrack_wall_ns_.fetch_add(
+            64ull * static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+            std::memory_order_relaxed);
+    }
 }
 
 SecondaryCompositorBootstrap::ResolvedCallbackOwner
@@ -1045,28 +1107,29 @@ SecondaryCompositorBootstrap::ResolveUniTaskRunnerOwner(void* runner) const noex
     if (runner == nullptr) {
         return out;
     }
-    const auto start = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lock(unitask_mutex_);
-        const auto it = tracked_unitask_runners_.find(runner);
-        if (it != tracked_unitask_runners_.end() && ResolveHandle(it->second.weak_runner) == runner) {
-            const auto& entry = it->second;
-            out.tracked = true;
-            if (entry.owner_slot > 0u && entry.owner_slot < kMaxSlots) {
-                const auto& slot = slots_[entry.owner_slot];
-                if (slot.spawned && entry.owner_generation != 0u &&
-                    slot.generation == entry.owner_generation) {
-                    out.slot = entry.owner_slot;
-                } else {
-                    out.slot = 0u;
-                    out.stale_generation = true;
-                }
+    const bool sample = (unitask_timing_samples_.fetch_add(1u, std::memory_order_relaxed) & 63u) == 0u;
+    const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::lock_guard<std::mutex> lock(unitask_mutex_);
+    const auto it = tracked_unitask_runners_.find(runner);
+    if (it != tracked_unitask_runners_.end() && ResolveHandle(it->second.weak_runner) == runner) {
+        const auto& entry = it->second;
+        out.tracked = true;
+        if (entry.owner_slot > 0u && entry.owner_slot < kMaxSlots) {
+            const auto& slot = slots_[entry.owner_slot];
+            if (slot.spawned && entry.owner_generation != 0u &&
+                slot.generation == entry.owner_generation) {
+                out.slot = entry.owner_slot;
+            } else {
+                out.slot = 0u;
+                out.stale_generation = true;
             }
         }
     }
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    context_switch_profile_.unitask_resolve_wall_ns += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    if (sample) {
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        context_switch_profile_.unitask_resolve_wall_ns += 64ull * static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+    }
     return out;
 }
 

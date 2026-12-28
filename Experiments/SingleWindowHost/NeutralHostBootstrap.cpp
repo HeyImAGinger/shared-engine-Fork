@@ -177,7 +177,8 @@ void* NeutralHostBootstrap::StartDedicatedProcess() {
         L"LOCALAPPDATA", L"NUMBER_OF_PROCESSORS", L"OS", L"Path", L"PATHEXT",
         L"PROCESSOR_ARCHITECTURE", L"PROCESSOR_IDENTIFIER", L"ProgramData", L"ProgramFiles",
         L"ProgramFiles(x86)", L"ProgramW6432", L"PUBLIC", L"SESSIONNAME",
-        L"SINGLE_WINDOW_PROFILES_ROOT", L"SystemDrive", L"SystemRoot", L"TEMP", L"TMP",
+        L"SINGLE_WINDOW_MEMORY_PROFILE", L"SINGLE_WINDOW_PROFILES_ROOT",
+        L"SystemDrive", L"SystemRoot", L"TEMP", L"TMP",
         L"USERDOMAIN", L"USERNAME", L"USERPROFILE", L"windir", L"ZAAP_GAME", L"ZAAP_RELEASE"
     };
     const auto display = ReadDisplayOptions();

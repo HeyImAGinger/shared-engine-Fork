@@ -113,7 +113,10 @@ public:
     std::uint64_t ContextSwitchCount() const noexcept { return context_switch_count_; }
     std::uint64_t ContextSwitchWallNs() const noexcept { return context_switch_wall_ns_; }
     ContextSwitchProfileStats InspectContextSwitchProfile() const noexcept {
-        return context_switch_profile_;
+        std::lock_guard<std::mutex> lock(unitask_mutex_);
+        ContextSwitchProfileStats snapshot = context_switch_profile_;
+        snapshot.unitask_untrack_wall_ns = unitask_untrack_wall_ns_.load(std::memory_order_relaxed);
+        return snapshot;
     }
     std::uint64_t CameraUnifiedCount() const noexcept { return camera_unified_count_; }
     RenderArbiterStats InspectRenderArbiter() const noexcept { return render_arbiter_stats_; }
@@ -146,6 +149,22 @@ public:
         return total;
     }
     std::size_t PruneExpiredCallbacks() noexcept;
+    struct CallbackCounts {
+        std::size_t runners = 0;
+        std::size_t delegates = 0;
+        std::size_t tweens = 0;
+    };
+    struct RetentionSnapshot {
+        bool available = false;
+        bool weak_tracking = false;
+        std::array<CallbackCounts, kMaxSlots> current{};
+        std::array<std::uint64_t, kMaxSlots> generations{};
+        std::array<std::size_t, kMaxSlots> static_handles{};
+        CallbackCounts retired{};
+        CallbackCounts expired{};
+        std::size_t delegate_capacity = 0;
+    };
+    RetentionSnapshot InspectRetention() const noexcept;
     std::size_t TrackedDelegateEntryCount() const noexcept { return tracked_delegate_total_; }
     std::size_t TrackedUniTaskCount() const noexcept {
         std::lock_guard<std::mutex> lock(unitask_mutex_);
@@ -978,6 +997,9 @@ private:
     std::size_t tween_prune_threshold_ = 256u;
     secondary_compositor::AsyncReflectionCache async_reflection_cache_{};
     mutable std::mutex unitask_mutex_{};
+    mutable std::atomic<std::uint64_t> unitask_timing_samples_{0u};
+    mutable std::atomic<std::uint64_t> unitask_untrack_wall_ns_{0u};
+    std::uint64_t delegate_timing_samples_ = 0u;
     std::unordered_map<void*, TrackedUniTaskRunner> tracked_unitask_runners_{};
     std::size_t unitask_prune_threshold_ = 256u;
     bool dotween_capacity_configured_ = false;

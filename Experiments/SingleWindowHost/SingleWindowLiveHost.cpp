@@ -1,4 +1,5 @@
 #include "Experiments/SingleWindowHost/SingleWindowLiveHost.h"
+#include "Experiments/SingleWindowHost/HostGcConfig.h"
 
 #include <chrono>
 #include <cstdio>
@@ -67,9 +68,13 @@ bool SingleWindowLiveHost::RequestNormalApplicationQuit() const noexcept {
 }
 
 void SingleWindowLiveHost::LogLine(const std::string& message) {
+    AppendLogLine(log_path_, message);
+}
+
+void SingleWindowLiveHost::AppendLogLine(const std::filesystem::path& path, std::string_view message) {
     constexpr std::uintmax_t kMaxLogBytes = 4u * 1024u * 1024u;
     constexpr std::size_t kMaxLineBytes = 4096u;
-    if (log_path_.empty()) {
+    if (path.empty()) {
         return;
     }
     // The host emits ASCII metrics. The trailing provider detail is free text and stays in memory.
@@ -84,19 +89,19 @@ void SingleWindowLiveHost::LogLine(const std::string& message) {
     }
     if (line.empty()) return;
     std::lock_guard<std::mutex> lock(log_mutex_);
-    if (!IsPrivateFileOrMissing(log_path_)) return;
+    if (!IsPrivateFileOrMissing(path)) return;
     std::error_code ec;
-    const auto existing = std::filesystem::file_size(log_path_, ec);
+    const auto existing = std::filesystem::file_size(path, ec);
     if (!ec && existing >= kMaxLogBytes) {
-        auto rotated = log_path_;
+        auto rotated = path;
         rotated += ".old";
         if (!IsPrivateFileOrMissing(rotated)) return;
         std::filesystem::remove(rotated, ec);
         if (ec) return;
-        std::filesystem::rename(log_path_, rotated, ec);
+        std::filesystem::rename(path, rotated, ec);
         if (ec) return;
     }
-    std::ofstream out(log_path_, std::ios::app | std::ios::binary);
+    std::ofstream out(path, std::ios::app | std::ios::binary);
     if (out.is_open()) {
         out << "[single-window] " << line << "\n";
     }
@@ -287,6 +292,7 @@ void SingleWindowLiveHost::InitializeOnMainThread() {
 #ifdef _WIN32
     if (game_assembly_module_ != nullptr) {
         perf_.gc_probe.Bind(game_assembly_module_);
+        ConfigureMemoryProfile();
         const bool unity_mem_ok = perf_.unity_mem_probe.Bind(game_assembly_module_);
         const bool tuning_ok = perf_.runtime_tuning.Bind(game_assembly_module_);
         const auto tuning_st = perf_.runtime_tuning.Stats();
@@ -302,12 +308,12 @@ void SingleWindowLiveHost::InitializeOnMainThread() {
         const bool ui_mem_ok = perf_.ui_memory_cleanup.Bind(
             game_assembly_module_,
             secondary_targets_.ui_tracker_namespace,
-            secondary_targets_.ui_tracker_type);
+            secondary_targets_.ui_tracker_type,
+            secondary_targets_.addressable_fields);
         const auto ui_mem_st = perf_.ui_memory_cleanup.Stats();
         const auto gc_snap = perf_.gc_probe.Sample();
-        auto read_env = [](const char* name, char* buf, DWORD cap) noexcept -> const char* {
-            const DWORD n = GetEnvironmentVariableA(name, buf, cap);
-            return (n > 0 && n < cap) ? buf : "unset";
+        auto read_env = [](const char* name, char* buf, std::size_t cap) noexcept {
+            return GetEnvironmentVariableA(name, buf, static_cast<DWORD>(cap));
         };
         char env_heap[32]{};
         char env_div[16]{};
@@ -324,14 +330,16 @@ void SingleWindowLiveHost::InitializeOnMainThread() {
             gc_snap.heap_bytes >= 0 ? static_cast<double>(gc_snap.heap_bytes) / (1024.0 * 1024.0) : -1.0,
             gc_snap.used_bytes >= 0 ? static_cast<double>(gc_snap.used_bytes) / (1024.0 * 1024.0) : -1.0,
             unity_mem_ok ? 1 : 0,
-            read_env("GC_INITIAL_HEAP_SIZE", env_heap, static_cast<DWORD>(sizeof(env_heap))),
-            read_env("GC_FREE_SPACE_DIVISOR", env_div, static_cast<DWORD>(sizeof(env_div))),
-            read_env("GC_UNMAP_THRESHOLD", env_unmap, static_cast<DWORD>(sizeof(env_unmap))),
-            read_env("GC_FORCE_UNMAP_ON_GCOLLECT", env_force_unmap, static_cast<DWORD>(sizeof(env_force_unmap))));
+            ReadGcSetting("GC_INITIAL_HEAP_SIZE", env_heap, read_env),
+            ReadGcSetting("GC_FREE_SPACE_DIVISOR", env_div, read_env),
+            ReadGcSetting("GC_UNMAP_THRESHOLD", env_unmap, read_env),
+            ReadGcSetting("GC_FORCE_UNMAP_ON_GCOLLECT", env_force_unmap, read_env));
         LogLine(gc_buf);
         LogLine("runtime_optimizations tuning=" + std::string(tuning_ok ? "1" : "0") +
                 " stack_off=" + (tuning_st.stack_trace_disabled ? "1" : "0") +
                 " load_budget=" + (tuning_st.loading_budget_ready ? "1" : "0") +
+                " upload_buf_pin=" + (tuning_st.async_upload_buffer_pinned ? "1" : "0") +
+                " upload_buf_mb=" + std::to_string(tuning_st.pinned_async_upload_buffer_mb) +
                 " unload=" + (tuning_st.unload_assets_ready ? "1" : "0") +
                 " anim_pool=" + (anim_pace_ok && anim_st.pool_ready ? "1" : "0") +
                 " anim_pacing=" + (anim_st.pacing_ready ? "1" : "0") +
@@ -967,6 +975,9 @@ void SingleWindowLiveHost::CompleteShutdownAfterClientQuit() {
     perf_.runtime_tuning.Reset();
     perf_.maintenance = {};
     perf_.last_map_stall_ns = 0u;
+    perf_.last_resource_probe_ns = 0u;
+    perf_.last_cleanup_delay_ns = 0u;
+    perf_.unload_started_ns = 0u;
     perf_.unity_mem_probe.Release();
     LogLine("host=shutdown_complete");
 }

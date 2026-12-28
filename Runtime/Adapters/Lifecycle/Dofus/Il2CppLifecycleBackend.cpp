@@ -465,8 +465,8 @@ void Il2CppLifecycleBackend::HandleNativeCompositorUpdate(void* self, void* meth
     obs.timestamp_ns = QueryMonotonicTimestampNs(qpc_frequency_hz_);
     // FILETIME units are 100 ns, but accounting may advance in much coarser steps.
     obs.main_thread_cpu_cumulative_ns = QueryCurrentThreadCpuNs();
-    // Refresh Win32 window and process counts periodically to keep per-frame overhead negligible.
-    if ((pass_counter_ % 60u) == 0u) {
+    // Multiple compositors can contribute passes to a single frame.
+    if (ShouldRefreshOsCounts(obs.timestamp_ns)) {
         std::uint32_t visible = 0u;
         std::uint32_t hidden = 0u;
         if (QueryProcessTopLevelWindows(visible, hidden)) {

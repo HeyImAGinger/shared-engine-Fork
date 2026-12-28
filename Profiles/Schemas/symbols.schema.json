@@ -106,6 +106,26 @@
           "session.ui_layer.type",
           "session.ui_layer.order_field",
           "session.ui_layer.name_field",
+          "session.addressables.instance_field",
+          "session.addressables.manager_field",
+          "session.addressables.operation_cache_field",
+          "session.addressables.status_field",
+          "session.addressables.progress_callback_field",
+          "session.addressables.delegate_target_field",
+          "session.addressables.request_field",
+          "session.addressables.bundle_request_field",
+          "session.addressables.completion_callback_field",
+          "session.addressables.result_handles_field",
+          "session.addressables.handle_operation_field",
+          "session.addressables.handle_version_field",
+          "session.addressables.operation_version_field",
+          "session.addressables.reference_count_field",
+          "session.addressables.entries_field",
+          "session.addressables.count_field",
+          "session.addressables.hash_field",
+          "session.addressables.key_field",
+          "session.addressables.value_field",
+          "session.addressables.free_count_field",
           "session.ui_tracker.type",
           "session.ui_tracker.document_field",
           "session.ui_tracker.root_field",
@@ -396,6 +416,12 @@
         ]
       },
       "patternProperties": {
+        "^session\\.addressables\\.": {
+          "required": ["owner_type"],
+          "properties": {
+            "owner_type": { "type": "string", "minLength": 1 }
+          }
+        },
         "^[a-z0-9_.]+$": {
           "type": "object",
           "additionalProperties": false,

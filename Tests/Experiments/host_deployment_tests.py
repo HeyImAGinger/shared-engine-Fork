@@ -63,6 +63,8 @@ class DeploymentTests(unittest.TestCase):
             },
         }
         for key, entry in symbols["symbols"].items():
+            if key.startswith("session.addressables."):
+                entry["owner_type"] = "FixtureProvider"
             if key.startswith("ui.") and entry["kind"] in ("method", "field"):
                 entry["owner_type"] = symbols["symbols"][key.rsplit(".", 1)[0] + ".type"]["target"]
         (version / "symbols.json").write_text(json.dumps(symbols), encoding="utf-8")
@@ -406,6 +408,12 @@ class DeploymentTests(unittest.TestCase):
         directory = re.search(r'return client_root / L"([^"]+)";', source)
         self.assertIsNotNone(directory)
         self.assertEqual(directory.group(1), deploy.PROFILES_DIRECTORY)
+
+    def test_host_does_not_override_collector_settings(self):
+        for name in ("VersionProxy.cpp", "HostGcConfig.h"):
+            source = (ROOT / "Experiments/SingleWindowHost" / name).read_text(encoding="utf-8")
+            self.assertNotIn("ConfigureHostGcEnvironment", source)
+            self.assertNotRegex(source, r'SetEnvironmentVariable[AW]?\s*\(\s*L?"GC_')
 
     def test_cli_requires_explicit_build(self):
         with contextlib.redirect_stderr(io.StringIO()):

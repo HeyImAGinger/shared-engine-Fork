@@ -431,6 +431,10 @@ ProfileLoadStatus ValidateSymbolsJson(
             binding.owner_type = std::get<std::string>(owner_v->value);
         }
 
+        if (kv.first.rfind("session.addressables.", 0) == 0 && binding.owner_type.empty()) {
+            detail = "Addressables field requires a declaring type: " + kv.first;
+            return ProfileLoadStatus::InvalidSymbolCatalog;
+        }
         out_bindings[static_cast<std::size_t>(*sem_key)] = std::move(binding);
     }
 

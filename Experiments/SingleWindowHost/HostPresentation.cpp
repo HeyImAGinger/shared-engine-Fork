@@ -120,15 +120,58 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
             break;
         }
     }
-    const auto plan = perf_.maintenance.Poll(now_ns, loads.pending, starting);
+    auto& tuning = perf_.runtime_tuning;
+    const bool unloading = tuning.PollUnloadPending();
+    if (!unloading && perf_.unload_started_ns) {
+        const auto elapsed = now_ns >= perf_.unload_started_ns ? now_ns - perf_.unload_started_ns : 0u;
+        LogLine("memory_maintenance=unload_completed elapsed_ms=" + std::to_string(elapsed / 1'000'000ull));
+        perf_.unload_started_ns = 0u;
+    }
+    const auto plan = perf_.maintenance.Poll(now_ns, loads.pending, starting, [&]() -> core::rendering::ResourceIdleState {
+        const auto resources = perf_.ui_memory_cleanup.InspectResourceActivity(false);
+        if (!unloading && (resources.available ? !resources.pending : !game_assembly_module_)) {
+            perf_.last_cleanup_delay_ns = 0u;
+            return core::rendering::ResourceIdleState::Idle;
+        }
+        if (!perf_.last_cleanup_delay_ns || now_ns - perf_.last_cleanup_delay_ns >= 60'000'000'000ull) {
+            perf_.last_cleanup_delay_ns = now_ns;
+            LogLine(std::string("memory_maintenance=deferred reason=") +
+                    (unloading ? "previous_unload" : resources.available ? "resource_pending" : "probe_unavailable"));
+        }
+        return (!unloading && resources.available)
+            ? core::rendering::ResourceIdleState::BusyProviders
+            : core::rendering::ResourceIdleState::Blocked;
+    });
     if (plan.budget != core::rendering::BudgetAction::None) {
         const auto current = perf_.runtime_tuning.ReadLoadingBudget();
         perf_.runtime_tuning.ApplyLoadingBudget(perf_.maintenance.ResolveBudget(plan.budget, current));
     }
     // A render callback can succeed while the map pass is intentionally suspended.
     // Report the awaiting operation without forcing visibility or timing it out.
-    if (loads.oldest_age_ns >= 5'000'000'000ull) {
-        if (!perf_.last_map_stall_ns || now_ns - perf_.last_map_stall_ns >= 30'000'000'000ull) {
+    const bool delayed = loads.oldest_age_ns >= 5'000'000'000ull;
+    const bool report_delay = delayed &&
+        (!perf_.last_map_stall_ns || now_ns - perf_.last_map_stall_ns >= 30'000'000'000ull);
+    // Sample the lead-up to a stall only in profiling mode. Never retain a
+    // managed object or emit a resource name to correlate samples.
+    if (!loads.pending) perf_.last_resource_probe_ns = 0u;
+    if (report_delay || (!memory_profile_.path.empty() && !delayed && loads.oldest_age_ns >= 1'000'000'000ull &&
+                         (!perf_.last_resource_probe_ns || now_ns - perf_.last_resource_probe_ns >= 2'000'000'000ull))) {
+        perf_.last_resource_probe_ns = now_ns;
+        const auto resources = perf_.ui_memory_cleanup.InspectResourceActivity(true);
+        LogLine("map_resources uptime_s=" + std::to_string((now_ns - perf_.host_start_ts_ns) / 1'000'000'000ull) +
+                " available=" + std::to_string(resources.available) +
+                " pending_ops=" + std::to_string(resources.pending) +
+                " requests=" + std::to_string(resources.requests) +
+                " done=" + std::to_string(resources.done) +
+                " callbacks_present=" + std::to_string(resources.callbacks) +
+                " completion_events=" + std::to_string(secondary_bootstrap_->InspectAsyncCallbacks().completion_events) +
+                " unreadable=" + std::to_string(resources.unreadable) +
+                " progress_min_pct=" + std::to_string(resources.min_progress_pct) +
+                " progress_max_pct=" + std::to_string(resources.max_progress_pct) +
+                " unloading=" + std::to_string(unloading));
+    }
+    if (delayed) {
+        if (report_delay) {
             perf_.last_map_stall_ns = now_ns;
             const auto callbacks = secondary_bootstrap_->InspectAsyncCallbacks();
             LogLine("map_load=delayed uptime_s=" + std::to_string((now_ns - perf_.host_start_ts_ns) / 1'000'000'000ull) +
@@ -177,8 +220,13 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
     }
 
     const auto unload_action = plan.unload;
+    bool succeeded = false;
     if (unload_action != core::rendering::AssetUnloadScheduleAction::None) {
-        if (perf_.runtime_tuning.ExecuteUnloadAction(unload_action)) {
+        succeeded = perf_.runtime_tuning.ExecuteUnloadAction(unload_action);
+        if (succeeded) {
+            if (unload_action != core::rendering::AssetUnloadScheduleAction::RunCloseWorkingSetTrim) {
+                perf_.unload_started_ns = now_ns;
+            }
             const char* label =
                 unload_action == core::rendering::AssetUnloadScheduleAction::RunCloseUnload
                     ? "close_unload_unused_assets"
@@ -186,7 +234,14 @@ void SingleWindowLiveHost::RunPeriodicMaintenance(std::uint64_t now_ns, std::siz
                            ? "close_working_set_trimmed"
                            : "periodic_unload_unused_assets");
             LogLine(std::string("memory_maintenance=") + label);
+        } else {
+            LogLine("memory_maintenance=action_failed action_id=" +
+                    std::to_string(static_cast<unsigned>(unload_action)));
         }
+    }
+
+    if (!memory_profile_.path.empty()) {
+        RecordMemoryProfile(now_ns, live_accounts, loads.pending, starting, unload_action, succeeded);
     }
 
     if (now_ns >= perf_.last_heartbeat_ts_ns &&
@@ -309,9 +364,10 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
     if (len > 0 && static_cast<std::size_t>(len) < sizeof(buf)) {
         const int n2 = std::snprintf(
             buf + len, sizeof(buf) - static_cast<std::size_t>(len),
-            " unloads=%llu anim_held=%llu anim_clamped=%llu sprites_evicted=%llu sprites_live=%d"
+            " unloads=%llu upload_buf_sup=%llu anim_held=%llu anim_clamped=%llu sprites_evicted=%llu sprites_live=%d"
             " minimized=%d",
             static_cast<unsigned long long>(rt_st.periodic_unloads + rt_st.close_unloads),
+            static_cast<unsigned long long>(rt_st.async_upload_buffer_writes_suppressed),
             static_cast<unsigned long long>(ap_st.held_unrendered),
             static_cast<unsigned long long>(ap_st.clamped_buffered),
             static_cast<unsigned long long>(ui_st.sprite_keys_evicted),

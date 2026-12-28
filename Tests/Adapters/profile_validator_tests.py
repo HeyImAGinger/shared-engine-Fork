@@ -73,6 +73,8 @@ def write_fixture_bundle(
             continue
         target = bus_target if sem_key == "session.event_bus.type" else f"sym_{sem_key.replace('.', '_')}"
         symbols[sem_key] = {"target": target, "kind": kind}
+        if sem_key.startswith("session.addressables."):
+            symbols[sem_key]["owner_type"] = "FixtureProvider"
     for key, entry in symbols.items():
         if key.startswith("ui.") and entry["kind"] in ("method", "field"):
             entry["owner_type"] = symbols[key.rsplit(".", 1)[0] + ".type"]["target"]
@@ -153,6 +155,29 @@ def test_compositor_field_owner() -> None:
         require(verify_symbols_in_metadata_binary(path, catalog) == ([key], []))
         path.write_bytes(data[:-1])
         expect_error(lambda: verify_symbols_in_metadata_binary(path, catalog), "INVALID_METADATA", "truncated")
+
+
+def test_nested_field_owner() -> None:
+    strings = b"\0First\0Other\0Entry\0status\0"
+    types = bytearray(4 * 82)
+    for index, owner in enumerate((b"First", b"Other")):
+        struct.pack_into("<IIIi", types, 82 * index, strings.index(owner), 0, 40 + index, -1)
+        struct.pack_into("<IIIi", types, 82 * (index + 2), strings.index(b"Entry"), 0, 60 + index, 40 + index)
+    struct.pack_into("<H", types, 2 * 82 + 62, 1)
+    fields = struct.pack("<III", strings.index(b"status"), 1, 0x04000001)
+    data = bytearray(380)
+    struct.pack_into("<II", data, 0, 0xFAB11BAF, 39)
+    for section, body, count in [(2, strings, 5), (5, b"", 0), (11, fields, 1), (19, types, 4)]:
+        struct.pack_into("<III", data, 8 + section * 12, len(data), len(body), count)
+        data.extend(body)
+    with tempfile.TemporaryDirectory(prefix="sw_nested_") as tmp:
+        path = Path(tmp) / "global-metadata.dat"
+        path.write_bytes(data)
+        key = "session.addressables.status_field"
+        for owner in ("First+Entry", "Other+Entry", "Entry", "Missing+Entry"):
+            field = {"kind": "field", "target": "status", "owner_type": owner}
+            actual = verify_symbols_in_metadata_binary(path, {"symbols": {key: field}})
+            require(actual == (([key], []) if owner == "First+Entry" else ([], [key])), owner)
 
 
 def test_audio_overload_selection() -> None:
@@ -271,6 +296,7 @@ def test_profile_input_limits(observed: ObservedClient) -> None:
 def run_tests(repo_root: Path) -> None:
     validate_schemas_directory(repo_root / "Profiles/Schemas")
     test_compositor_field_owner()
+    test_nested_field_owner()
     test_audio_overload_selection()
     require(SEMANTIC_SYMBOL_SPECS.get("ui.element.party_toggle") == (
         "element", "SecondaryCompositorIsolation", False))
@@ -414,7 +440,8 @@ def run_tests(repo_root: Path) -> None:
         "entries": [{"field": "fps", "kind": "integer"}],
     }
 
-    for missing in ("session.fight_input.type", "audio.manager.type"):
+    for missing in ("session.fight_input.type", "audio.manager.type", "session.addressables.status_field",
+                    "session.addressables.operation_cache_field", "session.addressables.request_field"):
         with tempfile.TemporaryDirectory(prefix="sw_py_prof_") as tmp:
             root = Path(tmp)
             write_fixture_bundle(

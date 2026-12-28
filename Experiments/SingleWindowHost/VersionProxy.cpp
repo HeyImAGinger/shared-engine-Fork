@@ -20,7 +20,6 @@
 #include <memory>
 
 #include "Experiments/SingleWindowHost/HostCrashDiagnostics.h"
-#include "Experiments/SingleWindowHost/HostGcConfig.h"
 #include "Experiments/SingleWindowHost/NeutralHostBootstrap.h"
 #include "Experiments/SingleWindowHost/NeutralZaapStub.h"
 #include "Experiments/SingleWindowHost/SingleWindowLiveHost.h"
@@ -345,8 +344,6 @@ int WINAPI HookUnityMain2(HINSTANCE inst, LPCWSTR data_dir, LPWSTR cmd_line, int
         host::diagnostics::WriteSessionDiagnosticLine(
             crash_guard_ok ? "crash_handler=guard_installed" : "crash_handler=guard_unavailable");
 
-        // Configure GC env before loading GameAssembly.dll so bdwgc picks up host sizing.
-        host::ConfigureHostGcEnvironment();
         if (state->il2cpp_init_hook.PreloadAndInstall(client_root, &HookIl2CppInit)) {
             state->neutral_bootstrap.Activate(&OnNeutralStartupWatchdogTimeout);
             if (wchar_t* neutral_cmd = state->neutral_bootstrap.CommandLine()) {

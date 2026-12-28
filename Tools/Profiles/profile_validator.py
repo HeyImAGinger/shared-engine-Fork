@@ -118,6 +118,26 @@ SEMANTIC_SYMBOL_SPECS: Dict[str, Tuple[str, str, bool]] = {
     "session.ui_layer.type": ("type", "SecondaryCompositorIsolation", False),
     "session.ui_layer.order_field": ("field", "SecondaryCompositorIsolation", False),
     "session.ui_layer.name_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.instance_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.manager_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.operation_cache_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.status_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.progress_callback_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.delegate_target_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.request_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.bundle_request_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.completion_callback_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.result_handles_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.handle_operation_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.handle_version_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.operation_version_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.reference_count_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.entries_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.count_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.hash_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.key_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.value_field": ("field", "SecondaryCompositorIsolation", False),
+    "session.addressables.free_count_field": ("field", "SecondaryCompositorIsolation", False),
     "session.ui_tracker.type": ("type", "SecondaryCompositorIsolation", False),
     "session.ui_tracker.document_field": ("field", "SecondaryCompositorIsolation", False),
     "session.ui_tracker.root_field": ("field", "SecondaryCompositorIsolation", False),
@@ -775,6 +795,8 @@ def validate_symbols_catalog(
                     "INVALID_SYMBOL_CATALOG",
                     f"Symbol entry '{sem_key}' field '{opt_field}' must be a string.",
                 )
+        if sem_key.startswith("session.addressables.") and not entry.get("owner_type"):
+            raise ProfileValidationError("INVALID_SYMBOL_CATALOG", f"Missing declaring type for '{sem_key}'.")
 
     for key, entry in symbols.items():
         if not key.startswith("ui.") or entry["kind"] not in ("method", "field"):
@@ -1340,11 +1362,29 @@ def verify_symbols_in_metadata_binary(
         owners[(so["container_base_namespace"].encode(), so["container_base_type"].encode())] = []
         owners[(so["slider_value_namespace"].encode(), so["slider_value_type"].encode())] = []
         owners[(so["option_base_namespace"].encode(), so["option_base_type"].encode())] = []
+    # Nested names are not unique. The declaring type is a by-value type index,
+    # not a row number in the metadata type definition table.
+    nested = {}
+    for ns, owner in list(owners):
+        if b"+" in owner:
+            outer, child = owner.split(b"+", 1)
+            owners.setdefault((ns, outer), [])
+            nested.setdefault(child, []).append((ns, outer, owner))
+    children = []
     for index in range(type_count):
         at = types + index * 82
         key = (name(at + 4), name(at))
-        if key in owners:
+        if key in owners and b"+" not in key[1]:
             owners[key].append(index)
+        if not key[0] and key[1] in nested:
+            children.append((index, key[1], struct.unpack_from("<i", raw, at + 12)[0]))
+    for index, child, declaring in children:
+        for ns, outer, owner in nested[child]:
+            parents = owners[ns, outer]
+            if len(parents) == 1 and declaring >= 0:
+                parent_type = struct.unpack_from("<I", raw, types + parents[0] * 82 + 8)[0]
+                if parent_type == declaring:
+                    owners[ns, owner].append(index)
 
     def matches_overload(semantic_key: str, member: int) -> bool:
         if semantic_key in UI_METHOD_ARITIES:

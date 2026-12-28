@@ -317,6 +317,10 @@ private:
     void UpdatePresentation(const core::diagnostics::FrameObservationInput& input);
     void RunPeriodicMaintenance(std::uint64_t now_ns, std::size_t live_accounts);
     void EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t live_accounts);
+    void ConfigureMemoryProfile();
+    void RecordMemoryProfile(std::uint64_t now_ns, std::size_t live_accounts,
+                             std::size_t pending, bool starting,
+                             core::rendering::AssetUnloadScheduleAction action, bool succeeded);
     void LogShutdownMemorySummary();
     void TickAccountsUi(const core::diagnostics::FrameObservationInput& input);
     std::size_t SyncAccountTabs();
@@ -334,6 +338,7 @@ private:
     static bool IsAudioNeutralHostBridge(void* user_data) noexcept;
     static core::audio::AudioArbiter* GetAudioArbiterBridge(void* user_data) noexcept;
     void LogLine(const std::string& message);
+    void AppendLogLine(const std::filesystem::path& path, std::string_view message);
 
     void* game_assembly_module_ = nullptr;
     std::filesystem::path client_root_{};
@@ -651,11 +656,26 @@ private:
         std::uint64_t host_start_ts_ns = 0u;
         std::uint64_t last_heartbeat_ts_ns = 0u;
         std::uint64_t last_map_stall_ns = 0u;
+        std::uint64_t last_resource_probe_ns = 0u;
+        std::uint64_t last_cleanup_delay_ns = 0u;
+        std::uint64_t unload_started_ns = 0u;
         std::uint64_t heartbeats_logged = 0u;
         void* cached_unity_hwnd = nullptr;
     };
 
     HostPerfTelemetry perf_{};
+    struct MemoryProfile {
+        std::filesystem::path path;
+        std::uint64_t last_sample_ns = 0;
+        std::uint64_t last_report_ns = 0;
+        std::uint64_t last_change_ns = 0;
+        std::uint64_t phases = 0;
+        bool unloading = false;
+        std::int64_t private_low = -1;
+        std::int64_t private_high = -1;
+        std::int64_t last_private = -1;
+        HostPerfTelemetry::HeapWindow heap{};
+    } memory_profile_{};
     bool stall_sampler_enabled_ = false;
     MainThreadStallSampler stall_sampler_{};
     std::atomic<bool> active_{false};

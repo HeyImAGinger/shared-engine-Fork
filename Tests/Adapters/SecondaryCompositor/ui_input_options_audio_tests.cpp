@@ -4,6 +4,113 @@
 namespace single_window::adapters::sessions::dofus {
 
 struct UiMemoryCleanupAdapterProbe {
+    static void CheckResourceActivity() {
+        struct Entry {
+            std::int32_t hash;
+            void* value;
+        };
+        struct Operation {
+            std::int32_t status;
+            bool readable;
+            bool done;
+            float progress;
+            bool callback;
+        };
+        static Operation pending{0, true, false, 0.25f, true};
+        static Operation delivered{0, true, true, 1.f, false};
+        static Operation missing{0, false, false, 0.f, true};
+        static Operation dependency{0, true, false, 0.f, false};
+        static Operation success{1, true, true, 1.f, false};
+        static int status_tag, pointer_tag, callback_tag, done_tag, progress_tag, reads;
+        UiMemoryCleanupAdapter adapter{};
+        REQUIRE(!adapter.InspectResourceActivity(false).available);
+        REQUIRE(!adapter.fields_.Complete());
+        adapter.fields_.status = "renamed_status";
+        adapter.fields_.completion_callback = "renamed_completion";
+        adapter.fields_.progress_callback = "renamed_progress";
+        adapter.fields_.delegate_target = "renamed_target";
+        adapter.fields_.request = "renamed_request";
+        adapter.fields_.request_owner = "Provider+Operation";
+        adapter.fields_.bundle_request = "renamed_bundle";
+        adapter.fields_.bundle_owner = "Bundle";
+        static int parent_tag;
+        static bool nested = true;
+        adapter.class_get_namespace_ = [](void*) { return ""; };
+        adapter.class_get_declaring_type_ = [](void*) -> void* { return nested ? &parent_tag : nullptr; };
+        adapter.class_get_name_ = [](void* type) {
+            if (type == &parent_tag) return "Provider";
+            return nested ? "Operation" : "Bundle";
+        };
+        adapter.object_get_class_ = [](void*) -> void* { return &pointer_tag; };
+        adapter.class_get_field_from_name_ = [](void*, const char* name) -> void* {
+            if (std::strcmp(name, "renamed_status") == 0) return &status_tag;
+            if (std::strcmp(name, "renamed_completion") == 0) return &callback_tag;
+            if (std::strcmp(name, "renamed_progress") == 0 || std::strcmp(name, "renamed_target") == 0 ||
+                std::strcmp(name, nested ? "renamed_request" : "renamed_bundle") == 0) return &pointer_tag;
+            return nullptr;
+        };
+        adapter.field_get_flags_ = [](const void*) { return 0; };
+        adapter.field_get_type_ = [](const void* f) { return f; };
+        adapter.class_from_type_ = [](const void* f) { return const_cast<void*>(f); };
+        adapter.class_is_valuetype_ = [](void* type) { return type == &status_tag; };
+        adapter.class_value_size_ = [](void*, std::uint32_t*) -> std::int32_t { return 4; };
+        adapter.field_get_value_ = [](void* obj, void* field, void* out) {
+            auto* op = static_cast<Operation*>(obj);
+            if (field == &status_tag) *static_cast<std::int32_t*>(out) = op->status;
+            else *static_cast<void**>(out) =
+                (op == &dependency || (field == &callback_tag && !op->callback)) ? nullptr : obj;
+        };
+        adapter.async_operation_class_ = &pointer_tag;
+        adapter.is_done_ = &done_tag;
+        adapter.progress_ = &progress_tag;
+        adapter.runtime_invoke_ = [](const void* getter, void* obj, void**, void** error) -> void* {
+            ++reads;
+            auto* op = static_cast<Operation*>(obj);
+            if (!op->readable) { *error = obj; return nullptr; }
+            if (getter == &done_tag) return &op->done;
+            return &op->progress;
+        };
+        adapter.object_unbox_ = [](void* boxed) { return boxed; };
+        Entry entries[] = {{-1, nullptr}, {1, &success}, {2, &pending}, {3, &delivered}, {4, &missing}};
+        constexpr std::size_t header = 24u;
+        auto scan = [&](bool details) {
+            return adapter.ScanOperations(reinterpret_cast<const char*>(entries), 5, sizeof(Entry),
+                                          header + offsetof(Entry, hash), header + offsetof(Entry, value), details);
+        };
+        REQUIRE(!scan(false).available);
+        adapter.object_header_bytes_ = header + 1;
+        REQUIRE(!scan(false).available);
+        adapter.object_header_bytes_ = header;
+        REQUIRE(scan(false).pending == 1u && reads == 0);
+        const auto activity = scan(true);
+        REQUIRE(activity.available && activity.pending == 3u && activity.requests == 3u);
+        REQUIRE(activity.done == 1u && activity.callbacks == 2u && activity.unreadable == 1u);
+        REQUIRE(activity.min_progress_pct == 25 && activity.max_progress_pct == 100);
+        adapter.fields_.request_owner = "Other+Operation";
+        REQUIRE(scan(true).requests == 0u);
+        adapter.fields_.request_owner = "Provider+Operation";
+        nested = false;
+        REQUIRE(scan(true).requests == 3u);
+        nested = true;
+        entries[2].value = nullptr;
+        REQUIRE(!scan(false).available);
+        entries[2].hash = entries[3].hash = entries[4].hash = -1;
+        REQUIRE(scan(false).available && scan(false).pending == 0u);
+        REQUIRE(!adapter.ScanOperations(nullptr, 1, 0, 0, 0, false).available);
+        REQUIRE(!adapter.ScanOperations(reinterpret_cast<const char*>(entries), 5, 1, header, header, true).available);
+
+        // Reproduce the five-session cache occupancy with synthetic objects. A
+        // dependency without its own request must not dilute request statistics.
+        std::vector<Entry> cache(710, Entry{-1, nullptr});
+        cache.insert(cache.end(), 2572, Entry{1, &success});
+        cache.insert(cache.end(), 8, Entry{1, &dependency});
+        cache.insert(cache.end(), 135, Entry{1, &pending});
+        const auto snapshot = adapter.ScanOperations(reinterpret_cast<const char*>(cache.data()), cache.size(),
+            sizeof(Entry), header + offsetof(Entry, hash), header + offsetof(Entry, value), true);
+        REQUIRE(snapshot.available && snapshot.pending == 143 && snapshot.requests == 135);
+        REQUIRE(snapshot.done == 0 && snapshot.callbacks == 135 && snapshot.unreadable == 0);
+    }
+
     static void CheckPreserves64BitGcHandle() {
         UiMemoryCleanupAdapter adapter{};
         static constexpr std::uintptr_t kHigh64BitHandle = static_cast<std::uintptr_t>(0x000002AACB5BC420ULL);
@@ -2137,6 +2244,7 @@ int main() {
     TestPanelRootCachingAndEntityFactoryScanSkipping();
     TestCombatSlotRefreshRoutesToOwningPanelSession();
     single_window::adapters::sessions::dofus::UiMemoryCleanupAdapterProbe::CheckPreserves64BitGcHandle();
-    std::cout << "adapters_secondary_compositor_ui_options PASSED (10 tests)\n";
+    single_window::adapters::sessions::dofus::UiMemoryCleanupAdapterProbe::CheckResourceActivity();
+    std::cout << "adapters_secondary_compositor_ui_options PASSED (11 tests)\n";
     return 0;
 }

@@ -27,7 +27,7 @@ void* UnityViewProjectionBackend::EnsureScratchRootList() const noexcept {
     if (exc != nullptr) {
         return nullptr;
     }
-    scratch_root_list_gchandle_ = bindings_.gchandle_new(list_obj, true);
+    scratch_root_list_gchandle_ = bindings_.gchandle_new(list_obj, false);
     return scratch_root_list_gchandle_ != 0u ? list_obj : nullptr;
 }
 

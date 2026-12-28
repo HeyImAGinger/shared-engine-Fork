@@ -54,6 +54,12 @@ void UiMemoryCleanupAdapter::Reset() noexcept {
     inflight_sprite_dicts_.clear();
     inspector_ = {};
     addr_ = {};
+    fields_ = {};
+    object_header_bytes_ = 0u;
+    array_header_bytes_ = 0u;
+    async_operation_class_ = nullptr;
+    is_done_ = nullptr;
+    progress_ = nullptr;
     next_sprite_sweep_ms_ = 0u;
     unused_tracker_.Reset();
     stats_ = {};
@@ -62,16 +68,22 @@ void UiMemoryCleanupAdapter::Reset() noexcept {
 bool UiMemoryCleanupAdapter::Bind(
     void* game_assembly_module,
     const std::string& ui_tracker_namespace,
-    const std::string& ui_tracker_type) noexcept {
+    const std::string& ui_tracker_type,
+    const AddressableFields& fields) noexcept {
     Reset();
 #if defined(_WIN32) && defined(_M_X64)
-    if (!game_assembly_module) return false;
+    if (!game_assembly_module || !fields.Complete()) return false;
+    std::uint32_t (*object_header_size)() = nullptr;
+    ResolveExport(game_assembly_module, "il2cpp_object_header_size", object_header_size);
+    if (!object_header_size) return false;
 
     ResolveExport(game_assembly_module, "il2cpp_domain_get", domain_get_);
     ResolveExport(game_assembly_module, "il2cpp_domain_get_assemblies", domain_get_assemblies_);
     ResolveExport(game_assembly_module, "il2cpp_assembly_get_image", assembly_get_image_);
     ResolveExport(game_assembly_module, "il2cpp_class_from_name", class_from_name_);
     ResolveExport(game_assembly_module, "il2cpp_class_get_name", class_get_name_);
+    ResolveExport(game_assembly_module, "il2cpp_class_get_namespace", class_get_namespace_);
+    ResolveExport(game_assembly_module, "il2cpp_class_get_declaring_type", class_get_declaring_type_);
     ResolveExport(game_assembly_module, "il2cpp_class_get_fields", class_get_fields_);
     ResolveExport(game_assembly_module, "il2cpp_class_get_field_from_name", class_get_field_from_name_);
     ResolveExport(game_assembly_module, "il2cpp_class_get_methods", class_get_methods_);
@@ -103,7 +115,8 @@ bool UiMemoryCleanupAdapter::Bind(
     ResolveExport(game_assembly_module, "il2cpp_gchandle_get_target", gchandle_get_target_);
 
     if (!domain_get_ || !domain_get_assemblies_ || !assembly_get_image_ || !class_from_name_ ||
-        !class_get_name_ || !class_get_fields_ || !class_get_field_from_name_ || !class_get_methods_ ||
+        !class_get_name_ || !class_get_namespace_ || !class_get_declaring_type_ ||
+        !class_get_fields_ || !class_get_field_from_name_ || !class_get_methods_ ||
         !class_get_method_from_name_ || !class_from_type_ || !class_get_element_class_ ||
         !class_get_type_ || !type_get_object_ || !class_is_subclass_of_ || !class_is_valuetype_ ||
         !class_value_size_ || !class_array_element_size_ || !field_get_flags_ || !field_get_type_ ||
@@ -113,7 +126,10 @@ bool UiMemoryCleanupAdapter::Bind(
         return false;
     }
     array_header_bytes_ = array_header_size_();
-    if (array_header_bytes_ < 16u) return false;
+    object_header_bytes_ = object_header_size();
+    if (!object_header_bytes_ || object_header_bytes_ >= array_header_bytes_) return false;
+    fields_ = fields;
+    const auto header = object_header_bytes_;
 
     void* domain = domain_get_();
     std::size_t asm_count = 0u;
@@ -161,13 +177,13 @@ bool UiMemoryCleanupAdapter::Bind(
             const void* ft = field_get_type_(f);
             void* fcls = ft ? class_from_type_(ft) : nullptr;
             if (!fcls) continue;
-            void* f_entries = class_get_field_from_name_(fcls, "_entries");
-            void* f_count = class_get_field_from_name_(fcls, "_count");
+            void* f_entries = class_get_field_from_name_(fcls, fields_.entries.c_str());
+            void* f_count = class_get_field_from_name_(fcls, fields_.count.c_str());
             const void* m_remove = class_get_method_from_name_(fcls, "Remove", 1);
             void* tab_cls = f_entries ? class_from_type_(field_get_type_(f_entries)) : nullptr;
             void* ent_cls = tab_cls ? class_get_element_class_(tab_cls) : nullptr;
-            void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, "hashCode") : nullptr;
-            void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, "key") : nullptr;
+            void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, fields_.hash.c_str()) : nullptr;
+            void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, fields_.key.c_str()) : nullptr;
             void* key_cls = f_key ? class_from_type_(field_get_type_(f_key)) : nullptr;
             if (!f_entries || !f_count || !m_remove || !ent_cls || !f_hash || !f_key || key_cls != ve_cls) {
                 continue;
@@ -175,8 +191,8 @@ bool UiMemoryCleanupAdapter::Bind(
             const std::size_t off_h = field_get_offset_(f_hash);
             const std::size_t off_k = field_get_offset_(f_key);
             const std::int32_t stride = class_array_element_size_(ent_cls);
-            if (off_h >= 16u && off_k >= 16u && stride > 0) {
-                ve_dicts_.push_back({f, f_entries, f_count, stride, off_h - 16u, off_k - 16u, m_remove});
+            if (off_h >= header && off_k >= header && stride > 0) {
+                ve_dicts_.push_back({f, f_entries, f_count, stride, off_h - header, off_k - header, m_remove});
             }
         }
     };
@@ -197,15 +213,15 @@ bool UiMemoryCleanupAdapter::Bind(
             const void* ft = field_get_type_(f);
             void* fcls = ft ? class_from_type_(ft) : nullptr;
             if (!fcls) continue;
-            void* f_entries = class_get_field_from_name_(fcls, "_entries");
-            void* f_count = class_get_field_from_name_(fcls, "_count");
-            void* f_free = class_get_field_from_name_(fcls, "_freeCount");
+            void* f_entries = class_get_field_from_name_(fcls, fields_.entries.c_str());
+            void* f_count = class_get_field_from_name_(fcls, fields_.count.c_str());
+            void* f_free = class_get_field_from_name_(fcls, fields_.free_count.c_str());
             const void* m_remove = class_get_method_from_name_(fcls, "Remove", 1);
             void* tab_cls = f_entries ? class_from_type_(field_get_type_(f_entries)) : nullptr;
             void* ent_cls = tab_cls ? class_get_element_class_(tab_cls) : nullptr;
-            void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, "hashCode") : nullptr;
-            void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, "key") : nullptr;
-            void* f_val = ent_cls ? class_get_field_from_name_(ent_cls, "value") : nullptr;
+            void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, fields_.hash.c_str()) : nullptr;
+            void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, fields_.key.c_str()) : nullptr;
+            void* f_val = ent_cls ? class_get_field_from_name_(ent_cls, fields_.value.c_str()) : nullptr;
             void* key_cls = f_key ? class_from_type_(field_get_type_(f_key)) : nullptr;
             void* val_cls = f_val ? class_from_type_(field_get_type_(f_val)) : nullptr;
             if (!f_entries || !f_count || !m_remove || !ent_cls || !f_hash || !f_key || !f_val ||
@@ -218,17 +234,17 @@ bool UiMemoryCleanupAdapter::Bind(
             const std::int32_t stride = class_array_element_size_(ent_cls);
             std::uint32_t align = 0u;
             const std::int32_t key_sz = class_value_size_(key_cls, &align);
-            if (off_h >= 16u && off_k >= 16u && off_v >= 16u && stride > 0 && key_sz > 0 && key_sz <= 32 &&
-                static_cast<std::int32_t>((off_k - 16u) + static_cast<std::size_t>(key_sz)) <= stride &&
-                static_cast<std::int32_t>((off_v - 16u) + sizeof(void*)) <= stride) {
+            if (off_h >= header && off_k >= header && off_v >= header && stride > 0 && key_sz > 0 && key_sz <= 32 &&
+                static_cast<std::int32_t>((off_k - header) + static_cast<std::size_t>(key_sz)) <= stride &&
+                static_cast<std::int32_t>((off_v - header) + sizeof(void*)) <= stride) {
                 sprite_cache_ = {
                     f, f_entries, f_count, f_free, key_cls, stride, key_sz,
-                    off_h - 16u, off_k - 16u, off_v - 16u, 0u, false, m_remove
+                    off_h - header, off_k - header, off_v - header, 0u, false, m_remove
                 };
                 if (void* f_i1 = class_get_field_from_name_(key_cls, "Item1")) {
                     const std::size_t off_i1 = field_get_offset_(f_i1);
-                    if (off_i1 >= 16u && (off_i1 - 16u) + sizeof(void*) <= static_cast<std::size_t>(key_sz)) {
-                        sprite_cache_.key_item1_offset = off_i1 - 16u;
+                    if (off_i1 >= header && (off_i1 - header) + sizeof(void*) <= static_cast<std::size_t>(key_sz)) {
+                        sprite_cache_.key_item1_offset = off_i1 - header;
                         sprite_cache_.has_key_item1 = true;
                     }
                 }
@@ -244,12 +260,12 @@ bool UiMemoryCleanupAdapter::Bind(
                 const void* ft = field_get_type_(f);
                 void* fcls = ft ? class_from_type_(ft) : nullptr;
                 if (!fcls) continue;
-                void* f_entries = class_get_field_from_name_(fcls, "_entries");
-                void* f_count = class_get_field_from_name_(fcls, "_count");
+                void* f_entries = class_get_field_from_name_(fcls, fields_.entries.c_str());
+                void* f_count = class_get_field_from_name_(fcls, fields_.count.c_str());
                 void* tab_cls = f_entries ? class_from_type_(field_get_type_(f_entries)) : nullptr;
                 void* ent_cls = tab_cls ? class_get_element_class_(tab_cls) : nullptr;
-                void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, "hashCode") : nullptr;
-                void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, "key") : nullptr;
+                void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, fields_.hash.c_str()) : nullptr;
+                void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, fields_.key.c_str()) : nullptr;
                 void* key_cls = f_key ? class_from_type_(field_get_type_(f_key)) : nullptr;
                 if (!f_entries || !f_count || !ent_cls || !f_hash || !f_key || key_cls != sprite_cache_.key_class) {
                     continue;
@@ -257,9 +273,9 @@ bool UiMemoryCleanupAdapter::Bind(
                 const std::size_t off_h = field_get_offset_(f_hash);
                 const std::size_t off_k = field_get_offset_(f_key);
                 const std::int32_t stride = class_array_element_size_(ent_cls);
-                if (off_h >= 16u && off_k >= 16u && stride > 0 &&
-                    static_cast<std::int32_t>((off_k - 16u) + static_cast<std::size_t>(sprite_cache_.key_size)) <= stride) {
-                    inflight_sprite_dicts_.push_back({f, f_entries, f_count, stride, off_h - 16u, off_k - 16u});
+                if (off_h >= header && off_k >= header && stride > 0 &&
+                    static_cast<std::int32_t>((off_k - header) + static_cast<std::size_t>(sprite_cache_.key_size)) <= stride) {
+                    inflight_sprite_dicts_.push_back({f, f_entries, f_count, stride, off_h - header, off_k - header});
                 }
             }
         }
@@ -295,9 +311,9 @@ bool UiMemoryCleanupAdapter::Bind(
             const std::size_t o4 = field_get_offset_(f_rval);
             const std::size_t o5 = field_get_offset_(f_bg);
             const std::size_t o6 = field_get_offset_(f_sp);
-            if (o1 >= 16u && o2 >= 16u && o3 >= 16u && o4 >= 16u && o5 >= 16u && o6 >= 16u) {
-                inspector_.ve_visual_data_ref_offset = o1 + (o2 - 16u) + (o3 - 16u);
-                inspector_.ref_visual_data_sprite_offset = o4 + (o5 - 16u) + (o6 - 16u);
+            if (o1 >= header && o2 >= header && o3 >= header && o4 >= header && o5 >= header && o6 >= header) {
+                inspector_.ve_visual_data_ref_offset = o1 + (o2 - header) + (o3 - header);
+                inspector_.ref_visual_data_sprite_offset = o4 + (o5 - header) + (o6 - header);
                 inspector_.direct_style_ready = true;
             }
         }
@@ -314,14 +330,14 @@ bool UiMemoryCleanupAdapter::Bind(
         if (f_items && f_size && cls_el && f_val) {
             const std::size_t off_v = field_get_offset_(f_val);
             const std::int32_t stride = class_array_element_size_(cls_el);
-            if (off_v >= 16u && stride > 0 &&
-                static_cast<std::int32_t>((off_v - 16u) + sizeof(void*)) <= stride) {
+            if (off_v >= header && stride > 0 &&
+                static_cast<std::int32_t>((off_v - header) + sizeof(void*)) <= stride) {
                 inspector_.ve_inline_style_field = f_inline;
                 inspector_.inline_values_managed_field = f_mgr;
                 inspector_.svm_items_field = f_items;
                 inspector_.svm_size_field = f_size;
                 inspector_.svm_stride = stride;
-                inspector_.svm_value_offset = off_v - 16u;
+                inspector_.svm_value_offset = off_v - header;
                 inspector_.inline_style_ready = true;
             }
         }
@@ -339,21 +355,26 @@ bool UiMemoryCleanupAdapter::Bind(
     }
 
     // Resolve public UnityEngine.AddressableAssets.Addressables handle table and Release(AsyncOperationHandle).
+    async_operation_class_ = find_class("UnityEngine", "AsyncOperation");
+    if (async_operation_class_) {
+        is_done_ = class_get_method_from_name_(async_operation_class_, "get_isDone", 0);
+        progress_ = class_get_method_from_name_(async_operation_class_, "get_progress", 0);
+    }
     if (void* addr_cls = find_class("UnityEngine.AddressableAssets", "Addressables")) {
-        addr_.instance_field = class_get_field_from_name_(addr_cls, "m_AddressablesInstance");
+        addr_.instance_field = class_get_field_from_name_(addr_cls, fields_.instance.c_str());
         void* impl_cls = addr_.instance_field ? class_from_type_(field_get_type_(addr_.instance_field)) : nullptr;
         if (impl_cls) {
-            addr_.res_to_handle_field = class_get_field_from_name_(impl_cls, "m_resultToHandle");
+            addr_.res_to_handle_field = class_get_field_from_name_(impl_cls, fields_.result_handles.c_str());
             void* r2h_cls = addr_.res_to_handle_field
                 ? class_from_type_(field_get_type_(addr_.res_to_handle_field)) : nullptr;
             if (r2h_cls) {
-                addr_.entries_field = class_get_field_from_name_(r2h_cls, "_entries");
-                addr_.count_field = class_get_field_from_name_(r2h_cls, "_count");
+                addr_.entries_field = class_get_field_from_name_(r2h_cls, fields_.entries.c_str());
+                addr_.count_field = class_get_field_from_name_(r2h_cls, fields_.count.c_str());
                 void* tab_cls = addr_.entries_field ? class_from_type_(field_get_type_(addr_.entries_field)) : nullptr;
                 void* ent_cls = tab_cls ? class_get_element_class_(tab_cls) : nullptr;
-                void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, "hashCode") : nullptr;
-                void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, "key") : nullptr;
-                void* f_val = ent_cls ? class_get_field_from_name_(ent_cls, "value") : nullptr;
+                void* f_hash = ent_cls ? class_get_field_from_name_(ent_cls, fields_.hash.c_str()) : nullptr;
+                void* f_key = ent_cls ? class_get_field_from_name_(ent_cls, fields_.key.c_str()) : nullptr;
+                void* f_val = ent_cls ? class_get_field_from_name_(ent_cls, fields_.value.c_str()) : nullptr;
                 if (ent_cls && f_hash && f_key && f_val) {
                     const std::size_t off_h = field_get_offset_(f_hash);
                     const std::size_t off_k = field_get_offset_(f_key);
@@ -362,16 +383,16 @@ bool UiMemoryCleanupAdapter::Bind(
                     void* val_cls = class_from_type_(field_get_type_(f_val));
                     std::uint32_t align = 0u;
                     const std::int32_t val_sz = val_cls ? class_value_size_(val_cls, &align) : 0;
-                    if (off_h >= 16u && off_k >= 16u && off_v >= 16u && stride > 0 &&
+                    if (off_h >= header && off_k >= header && off_v >= header && stride > 0 &&
                         val_sz > 0 && val_sz <= 64 &&
-                        static_cast<std::int32_t>((off_v - 16u) + static_cast<std::size_t>(val_sz)) <= stride) {
+                        static_cast<std::int32_t>((off_v - header) + static_cast<std::size_t>(val_sz)) <= stride) {
                         addr_.entry_stride = stride;
-                        addr_.hash_offset = off_h - 16u;
-                        addr_.key_offset = off_k - 16u;
-                        addr_.value_offset = off_v - 16u;
+                        addr_.hash_offset = off_h - header;
+                        addr_.key_offset = off_k - header;
+                        addr_.value_offset = off_v - header;
                         addr_.value_size = val_sz;
-                        void* f_op = class_get_field_from_name_(val_cls, "m_InternalOp");
-                        void* f_ver = class_get_field_from_name_(val_cls, "m_Version");
+                        void* f_op = class_get_field_from_name_(val_cls, fields_.handle_operation.c_str());
+                        void* f_ver = class_get_field_from_name_(val_cls, fields_.handle_version.c_str());
                         void* op_cls = f_op ? class_from_type_(field_get_type_(f_op)) : nullptr;
                         void* ver_cls = f_ver ? class_from_type_(field_get_type_(f_ver)) : nullptr;
                         if (op_cls && ver_cls &&
@@ -379,11 +400,11 @@ bool UiMemoryCleanupAdapter::Bind(
                             std::strcmp(class_get_name_(ver_cls), "Int32") == 0) {
                             const std::size_t op_off = field_get_offset_(f_op);
                             const std::size_t ver_off = field_get_offset_(f_ver);
-                            const std::size_t end = 16u + static_cast<std::size_t>(val_sz);
-                            if (op_off >= 16u && op_off + sizeof(void*) <= end &&
-                                ver_off >= 16u && ver_off + sizeof(std::int32_t) <= end) {
-                                addr_.op_offset = (off_v - 16u) + (op_off - 16u);
-                                addr_.version_offset = (off_v - 16u) + (ver_off - 16u);
+                            const std::size_t end = header + static_cast<std::size_t>(val_sz);
+                            if (op_off >= header && op_off + sizeof(void*) <= end &&
+                                ver_off >= header && ver_off + sizeof(std::int32_t) <= end) {
+                                addr_.op_offset = (off_v - header) + (op_off - header);
+                                addr_.version_offset = (off_v - header) + (ver_off - header);
                             }
                         }
                     }
@@ -417,6 +438,7 @@ bool UiMemoryCleanupAdapter::Bind(
     (void)game_assembly_module;
     (void)ui_tracker_namespace;
     (void)ui_tracker_type;
+    (void)fields;
     return false;
 #endif
 }
@@ -477,8 +499,8 @@ bool UiMemoryCleanupAdapter::ValidateAndExtractSpriteHandle(
         void* op_cls = object_get_class_(op);
         if (op_cls != addr_.cached_op_class) {
             addr_.cached_op_class = op_cls;
-            addr_.op_version_field = op_cls ? class_get_field_from_name_(op_cls, "m_Version") : nullptr;
-            addr_.op_ref_count_field = op_cls ? class_get_field_from_name_(op_cls, "m_referenceCount") : nullptr;
+            addr_.op_version_field = op_cls ? class_get_field_from_name_(op_cls, fields_.operation_version.c_str()) : nullptr;
+            addr_.op_ref_count_field = op_cls ? class_get_field_from_name_(op_cls, fields_.reference_count.c_str()) : nullptr;
         }
         if (!addr_.op_version_field || !addr_.op_ref_count_field) return false;
         std::int32_t cur_ver = 0;

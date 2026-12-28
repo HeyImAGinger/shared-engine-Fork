@@ -5,9 +5,21 @@
 #include <string>
 #include <vector>
 
+#include "Runtime/Adapters/Sessions/Dofus/AddressableFields.h"
 #include "Runtime/Core/Sessions/SpriteCacheEvictionPolicy.h"
 
 namespace single_window::adapters::sessions::dofus {
+
+struct ResourceActivity {
+    bool available = false;
+    std::uint32_t pending = 0;
+    std::uint32_t requests = 0;
+    std::uint32_t done = 0;
+    std::uint32_t callbacks = 0;
+    std::uint32_t unreadable = 0;
+    int min_progress_pct = -1;
+    int max_progress_pct = -1;
+};
 
 struct UiMemoryCleanupStats {
     bool bound = false;
@@ -35,7 +47,8 @@ public:
 
     bool Bind(void* game_assembly_module,
               const std::string& ui_tracker_namespace,
-              const std::string& ui_tracker_type) noexcept;
+              const std::string& ui_tracker_type,
+              const AddressableFields& fields) noexcept;
     void Reset() noexcept;
 
     // Removes all VisualElement keys whose panel matches closed_panel from tracked static dicts.
@@ -55,9 +68,19 @@ public:
         bool immediate = false) noexcept;
 
     const UiMemoryCleanupStats& Stats() const noexcept { return stats_; }
+    ResourceActivity InspectResourceActivity(bool details) const noexcept;
 
 private:
     friend struct UiMemoryCleanupAdapterProbe;
+    void* ReadReference(void* object, const char* field) const noexcept;
+    void InspectRequest(void* operation, ResourceActivity& activity) const noexcept;
+    ResourceActivity ScanOperations(const char* entries, std::size_t count, std::size_t stride,
+                                    std::size_t hash_offset, std::size_t value_offset, bool details) const noexcept;
+    AddressableFields fields_{};
+    std::size_t object_header_bytes_ = 0u;
+    void* async_operation_class_ = nullptr;
+    const void* is_done_ = nullptr;
+    const void* progress_ = nullptr;
 
     struct VisualElementDictInfo {
         void* field_ptr = nullptr;
@@ -154,6 +177,8 @@ private:
     const void* (*assembly_get_image_)(const void*) = nullptr;
     void* (*class_from_name_)(const void*, const char*, const char*) = nullptr;
     const char* (*class_get_name_)(void*) = nullptr;
+    const char* (*class_get_namespace_)(void*) = nullptr;
+    void* (*class_get_declaring_type_)(void*) = nullptr;
     void* (*class_get_fields_)(void*, void**) = nullptr;
     void* (*class_get_field_from_name_)(void*, const char*) = nullptr;
     const void* (*class_get_methods_)(void*, void**) = nullptr;

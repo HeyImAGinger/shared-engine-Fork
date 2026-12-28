@@ -166,8 +166,8 @@ bool SecondaryCompositorBootstrap::SpawnSecondaryCompositor(
         return fail("AddComponent for secondary compositor returned null.");
     }
 
-    const std::uintptr_t go_handle = bindings_.gchandle_new(go, true);
-    const std::uintptr_t comp_handle = bindings_.gchandle_new(comp_obj, true);
+    const std::uintptr_t go_handle = bindings_.gchandle_new(go, false);
+    const std::uintptr_t comp_handle = bindings_.gchandle_new(comp_obj, false);
     if (go_handle == 0u || comp_handle == 0u) {
         std::uintptr_t h1 = go_handle;
         std::uintptr_t h2 = comp_handle;

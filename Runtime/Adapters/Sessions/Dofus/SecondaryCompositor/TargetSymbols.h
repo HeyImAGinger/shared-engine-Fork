@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "Runtime/Adapters/Sessions/Dofus/AddressableFields.h"
 #include "Runtime/Core/Sessions/OptionsSyncPolicy.h"
 
 namespace single_window::adapters::sessions::dofus {
@@ -53,6 +54,7 @@ struct SecondaryCompositorTargetSymbols {
     std::string ui_layer_order_field{};
     std::string ui_layer_name_field{};
 
+    AddressableFields addressable_fields{};
     std::string ui_tracker_namespace{};
     std::string ui_tracker_type{};
     std::string ui_tracker_document_field{};

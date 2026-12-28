@@ -1,4 +1,5 @@
 #include "Experiments/SingleWindowHost/HostGcConfig.h"
+#include "Runtime/Adapters/Lifecycle/Dofus/Il2CppLifecycleBackend.h"
 #include "Experiments/SingleWindowHost/NeutralHostBootstrap.h"
 #include "Experiments/SingleWindowHost/NeutralZaapStub.h"
 #include "Experiments/SingleWindowHost/SingleWindowLiveHost.h"
@@ -103,20 +104,76 @@ struct AnimatorWorkerLifetimeProbe {
 #endif
 
 namespace single_window::adapters::lifecycle::dofus {
+struct LifecycleTimingProbe {
+    static bool Check() {
+        Il2CppLifecycleBackend backend(nullptr, {}, {}, {});
+        constexpr auto sec = 1'000'000'000ull;
+        if (backend.ShouldRefreshOsCounts(0) || !backend.ShouldRefreshOsCounts(sec)) return false;
+        for (unsigned i = 0; i < 3000; ++i) {
+            if (backend.ShouldRefreshOsCounts(sec + i)) return false;
+        }
+        return !backend.ShouldRefreshOsCounts(6 * sec - 1) &&
+               backend.ShouldRefreshOsCounts(6 * sec) && backend.ShouldRefreshOsCounts(sec);
+    }
+};
 struct LoadingBudgetProbe {
     static inline std::int32_t slice = 0;
     static inline std::int32_t priority = 0;
     static inline int unloads = 0;
+    static inline int frees = 0;
+    static inline bool done = false;
+    static inline bool fail_handle = false;
+    static inline bool fail_array = false;
+    static inline bool fail_target = false;
+    static inline void* holder[3]{};
+    static inline int stores = 0;
+    static void BindAsync(UnityRuntimeTuningAdapter& adapter) {
+        Bind(adapter);
+        frees = 0;
+        done = false;
+        adapter.unload_unused_assets_ = [](const void*) -> void* { ++unloads; return &done; };
+        adapter.is_done_ = [](void* op, const void*) { return op == &done && done; };
+    }
     static void Bind(UnityRuntimeTuningAdapter& adapter) {
         slice = 6;
         priority = 2;
         unloads = 0;
+        stores = 0;
+        adapter.operation_class_ = &done;
+        adapter.new_array_ = [](void* type, std::uintptr_t length) -> void* {
+            holder[2] = nullptr;
+            return !fail_array && type == &done && length == 1u ? holder : nullptr;
+        };
+        adapter.array_header_bytes_ = 2u * sizeof(void*);
+        adapter.store_reference_ = [](void* array, void** slot, void* value) {
+            if (array != holder || slot != &holder[2]) std::abort();
+            *slot = value;
+            ++stores;
+        };
+        adapter.new_handle_ = [](void* obj, bool pinned) -> std::uintptr_t {
+            return !fail_handle && obj == holder && pinned ? 0x123456789ULL : 0u;
+        };
+        adapter.get_target_ = [](std::uintptr_t handle) -> void* {
+            return !fail_target && handle == 0x123456789ULL ? holder : nullptr;
+        };
+        adapter.free_handle_ = [](std::uintptr_t) { ++frees; };
         adapter.upload_slice_.read = [](const void*) { return slice; };
         adapter.upload_slice_.write = [](std::int32_t v, const void*) { slice = v; };
         adapter.loading_priority_.read = [](const void*) { return priority; };
         adapter.loading_priority_.write = [](std::int32_t v, const void*) { priority = v; };
         adapter.stats_.loading_budget_ready = true;
         adapter.unload_unused_assets_ = [](const void*) -> void* { ++unloads; return nullptr; };
+    }
+    static void InstallRealDetours(
+        UnityRuntimeTuningAdapter& adapter,
+        void (*buf_fn)(std::int32_t, const void*),
+        void (*slice_fn)(std::int32_t, const void*),
+        void (*prio_fn)(std::int32_t, const void*)) {
+        adapter.Reset();
+        adapter.set_upload_buffer_size_ = buf_fn;
+        adapter.upload_slice_.write = slice_fn;
+        adapter.loading_priority_.write = prio_fn;
+        adapter.InstallSetterDetours();
     }
 };
 }  // namespace single_window::adapters::lifecycle::dofus
@@ -147,6 +204,8 @@ struct HostLifetimeTest {
     static int DedicatedListener() {
         REQUIRE(!NeutralHostBootstrap::StartDedicatedProcess());
         REQUIRE(!GetEnvironmentVariableW(L"SW_TEST_PARENT_ONLY", nullptr, 0));
+        wchar_t profile[2]{};
+        REQUIRE(GetEnvironmentVariableW(L"SINGLE_WINDOW_MEMORY_PROFILE", profile, 2) == 1 && profile[0] == L'1');
         REQUIRE(!GetEnvironmentVariableW(L"ZAAP_HASH", nullptr, 0));
         wchar_t suffix[64]{};
         REQUIRE(GetEnvironmentVariableW(L"ZAAP_RELEASE", suffix, 64));
@@ -182,6 +241,7 @@ struct HostLifetimeTest {
         REQUIRE(length < 256);
         REQUIRE(SetEnvironmentVariableW(L"ZAAP_RELEASE", suffix.c_str()));
         REQUIRE(SetEnvironmentVariableW(L"SW_TEST_PARENT_ONLY", L"parent"));
+        REQUIRE(SetEnvironmentVariableW(L"SINGLE_WINDOW_MEMORY_PROFILE", L"1"));
         SingleWindowPipeServer launcher;
         auto launch = [&](int id) {
             adapters::sessions::dofus::ZaapLaunchParams params{};
@@ -200,6 +260,7 @@ struct HostLifetimeTest {
         auto a = launch(1);
         REQUIRE(SetEnvironmentVariableW(L"ZAAP_RELEASE", length ? previous : nullptr));
         REQUIRE(SetEnvironmentVariableW(L"SW_TEST_PARENT_ONLY", nullptr));
+        REQUIRE(SetEnvironmentVariableW(L"SINGLE_WINDOW_MEMORY_PROFILE", nullptr));
         auto b = launch(2);
         REQUIRE(a.host_pid == b.host_pid);
         REQUIRE(WaitForAccountClosure(a.connection));
@@ -1054,30 +1115,28 @@ struct HostLifetimeTest {
         REQUIRE(direct_result.first && direct_result.second);
     }
 
-    static void HostGcProfileTiers() {
-        const auto low = ComputeHostGcProfile(8192u);
-        REQUIRE(low.initial_heap_mib == 256u);
-        REQUIRE(low.InitialHeapBytes() == 256ull * 1024ull * 1024ull);
-        REQUIRE(low.free_space_divisor == 3u);
-        REQUIRE(low.unmap_threshold == 3u);
-        REQUIRE(low.force_unmap_on_gcollect);
-
-        const auto mid = ComputeHostGcProfile(16384u);
-        REQUIRE(mid.initial_heap_mib == 512u);
-        REQUIRE(mid.free_space_divisor == 2u);
-        REQUIRE(mid.unmap_threshold == 3u);
-        REQUIRE(mid.force_unmap_on_gcollect);
-
-        const auto fallback = ComputeHostGcProfile(0u);
-        REQUIRE(fallback.initial_heap_mib == mid.initial_heap_mib);
-        REQUIRE(fallback.free_space_divisor == mid.free_space_divisor);
-
-        const auto high = ComputeHostGcProfile(32768u);
-        REQUIRE(high.initial_heap_mib == 512u);
-        REQUIRE(high.InitialHeapBytes() == 512ull * 1024ull * 1024ull);
-        REQUIRE(high.free_space_divisor == 2u);
-        REQUIRE(high.unmap_threshold == 3u);
-        REQUIRE(high.force_unmap_on_gcollect);
+    static void HostGcDiagnosticsRespectInheritedSettings() {
+        for (const auto* key : {"GC_INITIAL_HEAP_SIZE", "GC_FREE_SPACE_DIVISOR",
+                                "GC_UNMAP_THRESHOLD", "GC_FORCE_UNMAP_ON_GCOLLECT"}) {
+            auto report = [key](const char* value) {
+                char buffer[16]{};
+                auto reader = [=](const char* name, char* output, std::size_t cap) {
+                    REQUIRE(std::strcmp(name, key) == 0);
+                    const auto n = std::strlen(value);
+                    if (n < cap) std::memcpy(output, value, n);
+                    return n;
+                };
+                return std::string(ReadGcSetting(key, buffer, reader));
+            };
+            REQUIRE(report("") == "unset");
+            REQUIRE(report("0") == "0");
+            REQUIRE(report("268435456") == "268435456");
+            REQUIRE(report("536870912") == "536870912");
+            REQUIRE(report("2") == "2");
+            REQUIRE(report("3") == "3");
+            REQUIRE(report("1234567890123456") == "unset");
+            REQUIRE(report("unexpected") == "invalid");
+        }
     }
 
     static void HostCompositionFrameAndMailboxIntegration() {
@@ -1422,7 +1481,136 @@ struct HostLifetimeTest {
         REQUIRE(host.perf_.maintenance.LastPurgeNs() == 607u * sec);
         tick(608);
         REQUIRE(Probe::unloads == 1);
+        // A null operation was never accepted by Unity.
+        REQUIRE(host.perf_.runtime_tuning.Stats().close_unloads == 0u);
         host.perf_.runtime_tuning.Reset();
+        auto& tuning = host.perf_.runtime_tuning;
+        Probe::BindAsync(tuning);
+        using Action = core::rendering::AssetUnloadScheduleAction;
+        for (int i = 0; i < 20; ++i) {
+            Probe::done = false;
+            REQUIRE(tuning.ExecuteUnloadAction(Action::RunPeriodicUnload));
+            REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+            REQUIRE(tuning.PollUnloadPending());
+            REQUIRE(Probe::frees == i && Probe::unloads == i + 1);
+            Probe::done = true;
+            REQUIRE(!tuning.PollUnloadPending());
+            REQUIRE(!tuning.PollUnloadPending());
+            REQUIRE(Probe::frees == i + 1);
+        }
+        REQUIRE(tuning.Stats().unloads_completed == 20u);
+        REQUIRE(tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        tuning.Reset();
+        tuning.Reset();
+        REQUIRE(Probe::frees == 21);
+
+        Probe::BindAsync(tuning);
+        Probe::fail_array = true;
+        REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        REQUIRE(!tuning.PollUnloadPending() && Probe::unloads == 0 && Probe::frees == 0);
+        Probe::fail_array = false;
+        Probe::fail_target = true;
+        REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        REQUIRE(!tuning.PollUnloadPending() && Probe::unloads == 0 && Probe::frees == 1);
+        Probe::fail_target = false;
+        Probe::BindAsync(tuning);
+        Probe::fail_handle = true;
+        REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        REQUIRE(Probe::unloads == 0 && !tuning.PollUnloadPending());
+        Probe::fail_handle = false;
+        REQUIRE(tuning.ExecuteUnloadAction(Action::RunPeriodicUnload));
+        REQUIRE(tuning.PollUnloadPending());
+        REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        Probe::done = true;
+        REQUIRE(!tuning.PollUnloadPending() && Probe::frees == 1 && Probe::unloads == 1);
+        REQUIRE(Probe::stores == 1);
+        Probe::Bind(tuning);
+        REQUIRE(!tuning.ExecuteUnloadAction(Action::RunCloseUnload));
+        REQUIRE(!tuning.PollUnloadPending() && Probe::frees == 2 && Probe::stores == 0);
+        tuning.Reset();
+
+#if defined(_WIN32) && defined(_M_X64)
+        // Regression: exercise real x64 InlineDetour installation on executable stubs matching
+        // Dofus 3.8.4.9's QualitySettings/Application icall prologue (push rbx; sub rsp, 0x20).
+        auto* code_page = static_cast<std::uint8_t*>(
+            VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        REQUIRE(code_page != nullptr);
+        std::int32_t observed_buf_mb = 16;
+        std::int32_t observed_slice = 4;
+        std::int32_t observed_prio = 2;
+        auto emit_setter_stub = [](std::uint8_t* dst, std::int32_t* target_var) {
+            // 40 53               push rbx
+            // 48 83 ec 20         sub rsp, 0x20
+            // 48 b8 <imm64>       mov rax, target_var
+            // 89 08               mov [rax], ecx
+            // 48 83 c4 20 5b c3   add rsp, 0x20; pop rbx; ret
+            const std::uint8_t prefix[] = {0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0xB8};
+            const std::uint8_t suffix[] = {0x89, 0x08, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
+            std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(target_var);
+            std::memcpy(dst, prefix, sizeof(prefix));
+            std::memcpy(dst + sizeof(prefix), &addr, sizeof(addr));
+            std::memcpy(dst + sizeof(prefix) + sizeof(addr), suffix, sizeof(suffix));
+        };
+        using SetterFn = void (*)(std::int32_t, const void*);
+        emit_setter_stub(code_page + 0u, &observed_buf_mb);
+        emit_setter_stub(code_page + 64u, &observed_slice);
+        emit_setter_stub(code_page + 128u, &observed_prio);
+        FlushInstructionCache(GetCurrentProcess(), code_page, 256u);
+        SetterFn fn_buf = nullptr;
+        SetterFn fn_slice = nullptr;
+        SetterFn fn_prio = nullptr;
+        void* p_buf = code_page + 0u;
+        void* p_slice = code_page + 64u;
+        void* p_prio = code_page + 128u;
+        std::memcpy(&fn_buf, &p_buf, sizeof(fn_buf));
+        std::memcpy(&fn_slice, &p_slice, sizeof(fn_slice));
+        std::memcpy(&fn_prio, &p_prio, sizeof(fn_prio));
+
+        Probe::InstallRealDetours(tuning, fn_buf, fn_slice, fn_prio);
+        REQUIRE(tuning.Stats().async_upload_buffer_pinned);
+        REQUIRE(tuning.Stats().pinned_async_upload_buffer_mb == core::rendering::kPinnedAsyncUploadBufferSizeMb);
+        REQUIRE(observed_buf_mb == core::rendering::kPinnedAsyncUploadBufferSizeMb);
+        REQUIRE(tuning.Stats().loading_budget_ready);
+
+        // Live client toggles (256 <-> 16) hitting the patched x64 entry point must be suppressed.
+        fn_buf(256, nullptr);
+        fn_buf(16, nullptr);
+        REQUIRE(observed_buf_mb == core::rendering::kPinnedAsyncUploadBufferSizeMb);
+        REQUIRE(tuning.Stats().async_upload_buffer_writes_suppressed == 2u);
+
+        // Host idle throttle writes through trampoline; subsequent client writes update shadows.
+        const auto shadow_before = tuning.ReadLoadingBudget();
+        REQUIRE(shadow_before.upload_ms == 4 && shadow_before.priority == 2);
+        tuning.ApplyLoadingBudget({1, 1});
+        REQUIRE(observed_slice == 1 && observed_prio == 1);
+        const auto shadow_idle = tuning.ReadLoadingBudget();
+        REQUIRE(shadow_idle.upload_ms == 1 && shadow_idle.priority == 1);
+        fn_slice(32, nullptr);
+        fn_prio(4, nullptr);
+        REQUIRE(observed_slice == 32 && observed_prio == 4);
+        const auto shadow_client = tuning.ReadLoadingBudget();
+        REQUIRE(shadow_client.upload_ms == 32 && shadow_client.priority == 4);
+
+        // Reset must restore original prologue bytes so direct calls work again.
+        tuning.Reset();
+        fn_buf(16, nullptr);
+        REQUIRE(observed_buf_mb == 16);
+
+        // A rejected setter must not mark the buffer as pinned or break the other setters.
+        code_page[0] = 0xC3;
+        FlushInstructionCache(GetCurrentProcess(), code_page, 1u);
+        Probe::InstallRealDetours(tuning, fn_buf, fn_slice, nullptr);
+        REQUIRE(!tuning.Stats().async_upload_buffer_pinned);
+        REQUIRE(tuning.Stats().async_upload_buffer_writes_suppressed == 0u);
+        REQUIRE(tuning.Stats().loading_budget_ready);
+        REQUIRE(!tuning.ReadLoadingBudget().priority.has_value());
+        fn_slice(8, nullptr);
+        REQUIRE(observed_slice == 8 && tuning.ReadLoadingBudget().upload_ms == 8);
+        tuning.Reset();
+        fn_slice(6, nullptr);
+        REQUIRE(observed_slice == 6 && !tuning.Stats().loading_budget_ready);
+        VirtualFree(code_page, 0u, MEM_RELEASE);
+#endif
     }
 
     static void TwoPhaseClientQuitKeepsNeutralOptionsGuardArmedAndSavesVisibleSlotLast() {
@@ -2013,7 +2201,71 @@ struct HostLifetimeTest {
         REQUIRE(!host.EnqueueExternalLaunch(p1, 2));
         REQUIRE(host.PendingExternalLaunchCount() == 0u);
     }
+    static void OptInMemoryProfile() {
+        SingleWindowLiveHost host;
+        const auto dir = std::filesystem::temp_directory_path() /
+            ("sw_profile_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        REQUIRE(std::filesystem::create_directory(dir));
+        host.client_root_ = dir;
+        host.log_path_ = dir / "host.log";
+        const auto profile = dir / "single-window-memory.log";
+        const auto flag = dir / "single-window-memory.flag";
+#ifdef _WIN32
+        REQUIRE(SetEnvironmentVariableW(L"SINGLE_WINDOW_MEMORY_PROFILE", L"10"));
+#endif
+        host.ConfigureMemoryProfile();
+        REQUIRE(host.memory_profile_.path.empty());
+        REQUIRE(!std::filesystem::exists(profile));
+        std::ofstream(flag).close();
+        host.ConfigureMemoryProfile();
+        REQUIRE(host.memory_profile_.path == profile);
+        constexpr auto sec = 1'000'000'000ull;
+        host.RunPeriodicMaintenance(sec, 0);
+        host.RunPeriodicMaintenance(15 * sec, 0);
+        REQUIRE(host.memory_profile_.last_report_ns == sec);
+        host.RunPeriodicMaintenance(16 * sec, 0);
+        REQUIRE(host.memory_profile_.last_report_ns == 16 * sec);
+        host.slots_[1].phase = SingleWindowLiveHost::SlotPhase::SessionObserved;
+        host.RunPeriodicMaintenance(17 * sec, 1);
+        host.perf_.maintenance.ScheduleCloseCleanup(17 * sec);
+        host.RunPeriodicMaintenance(20 * sec, 1);
+        auto& tuning = host.perf_.runtime_tuning;
+        using Probe = adapters::lifecycle::dofus::LoadingBudgetProbe;
+        Probe::BindAsync(tuning);
+        host.perf_.maintenance.ScheduleCloseCleanup(21 * sec);
+        host.RunPeriodicMaintenance(24 * sec, 1);
+        REQUIRE(host.memory_profile_.unloading);
+        host.RunPeriodicMaintenance(60 * sec, 1);
+        REQUIRE(host.memory_profile_.unloading && !tuning.Stats().working_set_trims);
+        Probe::done = true;
+        host.RunPeriodicMaintenance(60 * sec + 1, 1);
+        REQUIRE(!host.memory_profile_.unloading && host.memory_profile_.last_change_ns == 60 * sec + 1);
+        REQUIRE(Probe::frees == 1);
+        tuning.Reset();
+        REQUIRE(host.perf_.heartbeats_logged == 0u);
+        std::ifstream in(profile);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        REQUIRE(text.find("memory_sample uptime_s=15 ") != std::string::npos);
+        REQUIRE(text.find("memory_sample uptime_s=16 frame=0 accounts=1 stable_s=0") != std::string::npos);
+        REQUIRE(text.find("action=close_unload applied=0") != std::string::npos);
+        REQUIRE(text.find("unloading=1 unloads_completed=0") != std::string::npos);
+        REQUIRE(text.find("unloading=0 unloads_completed=1") != std::string::npos);
+        REQUIRE(text.find("gc_min_mb=-1.00") != std::string::npos);
+        REQUIRE(text.find("private_ws_mb=") != std::string::npos);
+#ifdef _WIN32
+        REQUIRE(text.find("private_mb=-1") == std::string::npos);
+        REQUIRE(text.find("handles=-1") == std::string::npos);
+        REQUIRE(SetEnvironmentVariableW(L"SINGLE_WINDOW_MEMORY_PROFILE", nullptr));
+#endif
+        REQUIRE(std::filesystem::remove(profile));
+        REQUIRE(std::filesystem::remove(flag));
+        REQUIRE(std::filesystem::remove(host.log_path_));
+        REQUIRE(std::filesystem::remove(dir));
+    }
+
     static void PeriodicMaintenanceAndPerfHeartbeat() {
+        REQUIRE(adapters::lifecycle::dofus::LifecycleTimingProbe::Check());
         SingleWindowLiveHost host;
         const auto directory = std::filesystem::temp_directory_path() /
             ("sw_heartbeat_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -2131,7 +2383,7 @@ int main() {
     single_window::experiments::host::HostLifetimeTest::StallSamplerOptInAndExcludesPlayerInternals();
     single_window::experiments::host::HostLifetimeTest::HostIncarnationMonotonicAcrossReinit();
     single_window::experiments::host::HostLifetimeTest::LastAccountWaitsForUnloadAndObligationsAndParityWithDirectHost();
-    single_window::experiments::host::HostLifetimeTest::HostGcProfileTiers();
+    single_window::experiments::host::HostLifetimeTest::HostGcDiagnosticsRespectInheritedSettings();
     single_window::experiments::host::HostLifetimeTest::HostCompositionFrameAndMailboxIntegration();
     single_window::experiments::host::HostLifetimeTest::StartupAndBootTimeoutsIndependentOfPassCadence();
     single_window::experiments::host::HostLifetimeTest::TwoPhaseClientQuitKeepsNeutralOptionsGuardArmedAndSavesVisibleSlotLast();
@@ -2141,6 +2393,7 @@ int main() {
     single_window::experiments::host::HostLifetimeTest::ExternalHostObserverAndLaunchQueue();
     single_window::experiments::host::HostLifetimeTest::AnimationWorkersDrainBeforeClientQuit();
     single_window::experiments::host::HostLifetimeTest::PeriodicMaintenanceAndPerfHeartbeat();
+    single_window::experiments::host::HostLifetimeTest::OptInMemoryProfile();
     single_window::experiments::host::HostLifetimeTest::HostLogResidesInSharedEngineLogsDirectory();
     std::cout << "PASS: experiments_host_lifetime\n";
 }

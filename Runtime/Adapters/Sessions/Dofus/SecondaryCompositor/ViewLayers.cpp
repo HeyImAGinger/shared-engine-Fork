@@ -54,7 +54,7 @@ bool SecondaryCompositorBootstrap::EnsureSlotLayersCloned(std::size_t slot_index
         return false;
     }
 
-    const std::uintptr_t list_handle = bindings_.gchandle_new(cloned_list, true);
+    const std::uintptr_t list_handle = bindings_.gchandle_new(cloned_list, false);
     if (list_handle == 0u) {
         return false;
     }
@@ -97,7 +97,7 @@ bool SecondaryCompositorBootstrap::EnsureSlotLayersCloned(std::size_t slot_index
             FreeHandle(tmp);
             return false;
         }
-        handles[i] = bindings_.gchandle_new(new_layer, true);
+        handles[i] = bindings_.gchandle_new(new_layer, false);
         if (handles[i] == 0u) {
             for (auto& h : handles) FreeHandle(h);
             std::uintptr_t tmp = list_handle;

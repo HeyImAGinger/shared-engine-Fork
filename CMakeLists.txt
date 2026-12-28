@@ -134,6 +134,7 @@ if(BUILD_TESTING OR SINGLE_WINDOW_BUILD_EXPERIMENTAL_TRIAL_TOOLS)
         Runtime/Adapters/Sessions/Dofus/SecondaryCompositor/NativeCallbackHandlers.cpp
         Runtime/Adapters/Sessions/Dofus/Animator2DPacingAdapter.cpp
         Runtime/Adapters/Sessions/Dofus/UiMemoryCleanupAdapter.cpp
+        Runtime/Adapters/Sessions/Dofus/AddressableRequests.cpp
         Runtime/Adapters/Sessions/Dofus/ZaapBootstrap.cpp
     )
     target_link_libraries(single_window_adapter_sessions_dofus PUBLIC

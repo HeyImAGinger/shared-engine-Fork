@@ -140,6 +140,15 @@ public:
 
 private:
     struct Il2CppApi;
+    friend struct LifecycleTimingProbe;
+    bool ShouldRefreshOsCounts(std::uint64_t now_ns) noexcept {
+        if (!now_ns) return false;
+        constexpr std::uint64_t interval_ns = 5'000'000'000ull;
+        if (last_os_query_ns_ && now_ns >= last_os_query_ns_ &&
+            now_ns - last_os_query_ns_ < interval_ns) return false;
+        last_os_query_ns_ = now_ns;
+        return true;
+    }
 
     void* game_assembly_module_ = nullptr;
     LifecycleTargetSymbols targets_{};
@@ -179,6 +188,7 @@ private:
     std::uint32_t resolved_capabilities_mask_ = 0u;
     std::uint64_t qpc_frequency_hz_ = 0u;
     std::uint64_t pass_counter_ = 0u;
+    std::uint64_t last_os_query_ns_ = 0u;
     std::optional<std::uint32_t> cached_process_count_{};
     std::optional<std::uint32_t> cached_visible_windows_{};
     std::optional<std::uint32_t> cached_hidden_windows_{};

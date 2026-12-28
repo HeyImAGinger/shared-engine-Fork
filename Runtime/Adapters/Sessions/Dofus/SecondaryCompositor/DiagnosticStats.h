@@ -157,6 +157,7 @@ struct MismatchSiteStat {
 };
 
 struct AsyncCallbackStats {
+    std::uint64_t completion_events = 0;
     std::uint64_t split_invokes = 0;
     std::uint64_t stale_callbacks = 0;
     std::uint64_t completion_drain_failures = 0;

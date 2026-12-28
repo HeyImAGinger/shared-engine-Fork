@@ -17,6 +17,7 @@ add_library(single_window_live_host STATIC
     SingleWindowLiveHost.cpp
     HostSetup.cpp
     HostPresentation.cpp
+    HostMemoryProfile.cpp
     HostAccountsUi.cpp
     HostCrashDiagnostics.cpp
     SecondarySessions.cpp
@@ -96,6 +97,10 @@ target_link_libraries(single_window_version_proxy PRIVATE
 single_window_configure_cxx(single_window_version_proxy)
 
 if(BUILD_TESTING)
+    add_test(NAME tools_memory_profile
+        COMMAND "${Python3_EXECUTABLE}" -B -X utf8
+            "${PROJECT_SOURCE_DIR}/Tests/Experiments/memory_profile_tests.py")
+
     add_executable(experiments_single_window_pipe
         "${PROJECT_SOURCE_DIR}/Tests/Experiments/single_window_pipe_tests.cpp"
     )

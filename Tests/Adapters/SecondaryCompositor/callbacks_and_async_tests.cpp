@@ -308,9 +308,11 @@ void TestDelegateListPerCallbackContextAndGeneration() {
         // own owner slot, fallback runs to finish TaskCompletionSource + m_InDeferredComplete,
         // and slot 0 is restored afterwards.
         const int clears_start = env.dl_clear_calls;
+        const auto events = boot.InspectAsyncCallbacks().completion_events;
         boot.HandleAsyncOpInvokeCompletionEvent(op, [](void*, const void*) {
             ++s_completion_fallback_calls;
         }, nullptr);
+        REQUIRE(boot.InspectAsyncCallbacks().completion_events == events + 1u);
         REQUIRE(s_completion_fallback_calls == 1);
         REQUIRE(env.dl_clear_calls == clears_start + 1);
         REQUIRE(ll->ll_count == 0 && ll->ll_head == nullptr);
@@ -1264,6 +1266,32 @@ void TestUniTaskRunnerContextGenerationAndRecycling() {
         boot.HandleUniTaskReturn(worker_only_runner, [](void*, const void*) {}, nullptr);
         boot.HandleUniTaskReturn(runner_2, [](void*, const void*) {}, nullptr);
 
+        // Concurrent returns of untracked tasks must not mutate the registry while
+        // the host collects timing snapshots. Only the main thread touches fake objects.
+        const auto count_before = boot.TrackedUniTaskCount();
+        const auto timing_before = boot.InspectContextSwitchProfile().unitask_untrack_wall_ns;
+        std::atomic<bool> start_returns{false};
+        auto return_worker = [&]() {
+            int untracked = 0;
+            while (!start_returns.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int i = 0; i < 8192; ++i) boot.HandleUniTaskReturn(&untracked, nullptr, nullptr);
+        };
+        std::thread first_return(return_worker);
+        std::thread second_return(return_worker);
+        start_returns.store(true, std::memory_order_release);
+        auto previous = timing_before;
+        bool monotonic = true;
+        for (int i = 0; i < 1024; ++i) {
+            const auto current = boot.InspectContextSwitchProfile().unitask_untrack_wall_ns;
+            monotonic &= current >= previous;
+            previous = current;
+        }
+        first_return.join();
+        second_return.join();
+        const auto total = boot.InspectContextSwitchProfile().unitask_untrack_wall_ns;
+        REQUIRE(monotonic && total >= previous && total > timing_before);
+        REQUIRE(boot.TrackedUniTaskCount() == count_before);
+
         // 20-cycle close/reopen + TaskPool recycle endurance: zero GC handle leaks.
         FakeObject* pooled_runner = env.MakeObj(&env.cls_other, "pooled_runner");
         for (int cycle = 0; cycle < 20; ++cycle) {
@@ -1833,9 +1861,19 @@ void TestAsyncCallbackIndexedTrackingReflectionCacheAndAddressReuse() {
             boot.HandleTweenAddActive(tween, nullptr, nullptr);
             boot.LeaveContext(context);
             REQUIRE(env.live_handle_count == baseline + 4u);
+            const auto active = boot.InspectRetention();
+            REQUIRE(active.available && active.weak_tracking);
+            REQUIRE(active.current[1].runners == 1u && active.current[2].runners == 1u);
+            REQUIRE(active.current[1].delegates == 1u && active.current[1].tweens == 1u);
+            REQUIRE(active.delegate_capacity >= 1u);
+            REQUIRE(active.retired.runners == 0u);
             for (auto& [id, target] : env.gc_handles) {
                 if (target == runner || target == action || target == tween) target = nullptr;
             }
+            const auto expired = boot.InspectRetention();
+            REQUIRE(expired.expired.runners == 1u && expired.expired.delegates == 1u);
+            REQUIRE(expired.expired.tweens == 1u && expired.current[1].runners == 0u);
+            REQUIRE(env.live_handle_count == baseline + 4u);
             REQUIRE(boot.DestroySecondaryCompositor(1u));
             REQUIRE(boot.TrackedUniTaskCount() == 1u);
             REQUIRE(boot.TrackedDelegateCount() == 0u);
@@ -1848,7 +1886,15 @@ void TestAsyncCallbackIndexedTrackingReflectionCacheAndAddressReuse() {
             REQUIRE(boot.SpawnSecondaryCompositor(1u, b1, &err));
             REQUIRE(env.live_handle_count == baseline);
         }
+        const auto generation = boot.InspectRetention().generations[2];
+        REQUIRE(boot.DestroySecondaryCompositor(2u));
+        env.next_secondary_bus = bus_2;
+        REQUIRE(boot.SpawnSecondaryCompositor(2u, b2, &err));
+        const auto reopened = boot.InspectRetention();
+        REQUIRE(reopened.generations[2] != generation);
+        REQUIRE(reopened.retired.runners == 1u && reopened.current[2].runners == 0u);
         boot.HandleUniTaskReturn(survivor, nullptr, nullptr);
+        REQUIRE(boot.InspectRetention().retired.runners == 0u);
 
         REQUIRE(boot.DestroySecondaryCompositor(1u));
         REQUIRE(boot.DestroySecondaryCompositor(2u));
