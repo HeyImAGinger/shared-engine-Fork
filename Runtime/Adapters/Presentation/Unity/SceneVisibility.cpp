@@ -161,13 +161,14 @@ bool UnityViewProjectionBackend::RefreshHiddenVisuals(
     ExplicitUnityView& view, void* roots, std::int32_t count) const {
     const auto header = bindings_.array_header_size();
     if (!header) return false;
+    const bool skip_renderers = ShouldSkipRendererHiding(view);
     const auto type_for = [&](void* klass) {
         return klass ? bindings_.type_get_object(bindings_.class_get_type(klass)) : nullptr;
     };
-    void* renderers = type_for(bindings_.renderer_class);
+    void* renderers = skip_renderers ? nullptr : type_for(bindings_.renderer_class);
     void* canvases = type_for(bindings_.canvas_class);
     void* documents = bindings_.CanPreserveUiTreeVisibility() ? type_for(bindings_.ui_document_class) : nullptr;
-    if (!renderers || !canvases || (bindings_.CanPreserveUiTreeVisibility() && !documents)) return false;
+    if ((!skip_renderers && !renderers) || !canvases || (bindings_.CanPreserveUiTreeVisibility() && !documents)) return false;
     void* main_document = bindings_.gchandle_get_target(view.ui_document_gchandle);
     auto& observed = scratch_visuals_;
     observed.clear();
@@ -196,7 +197,7 @@ bool UnityViewProjectionBackend::RefreshHiddenVisuals(
         void* go = bindings_.game_object_list_get_item(roots, i, bindings_.game_object_list_get_item_mi);
         if (!go || !bindings_.object_is_alive(go, nullptr) ||
             bindings_.game_object_get_scene(go, nullptr) != view.scene ||
-            !collect(go, renderers, SceneVisualKind::Renderer) ||
+            (!skip_renderers && !collect(go, renderers, SceneVisualKind::Renderer)) ||
             !collect(go, canvases, SceneVisualKind::Canvas) ||
             (documents && !collect(go, documents, SceneVisualKind::Document))) return false;
     }
@@ -250,13 +251,14 @@ bool UnityViewProjectionBackend::AppendHiddenVisuals(
     ExplicitUnityView& view, void* roots, std::int32_t start_index, std::int32_t count) const {
     const auto header = bindings_.array_header_size();
     if (!header) return false;
+    const bool skip_renderers = ShouldSkipRendererHiding(view);
     const auto type_for = [&](void* klass) {
         return klass ? bindings_.type_get_object(bindings_.class_get_type(klass)) : nullptr;
     };
-    void* renderers = type_for(bindings_.renderer_class);
+    void* renderers = skip_renderers ? nullptr : type_for(bindings_.renderer_class);
     void* canvases = type_for(bindings_.canvas_class);
     void* documents = bindings_.CanPreserveUiTreeVisibility() ? type_for(bindings_.ui_document_class) : nullptr;
-    if (!renderers || !canvases || (bindings_.CanPreserveUiTreeVisibility() && !documents)) return false;
+    if ((!skip_renderers && !renderers) || !canvases || (bindings_.CanPreserveUiTreeVisibility() && !documents)) return false;
     void* main_document = bindings_.gchandle_get_target(view.ui_document_gchandle);
     auto& observed = scratch_visuals_;
     observed.clear();
@@ -285,7 +287,7 @@ bool UnityViewProjectionBackend::AppendHiddenVisuals(
         void* go = bindings_.game_object_list_get_item(roots, i, bindings_.game_object_list_get_item_mi);
         if (!go || !bindings_.object_is_alive(go, nullptr) ||
             bindings_.game_object_get_scene(go, nullptr) != view.scene ||
-            !collect(go, renderers, SceneVisualKind::Renderer) ||
+            (!skip_renderers && !collect(go, renderers, SceneVisualKind::Renderer)) ||
             !collect(go, canvases, SceneVisualKind::Canvas) ||
             (documents && !collect(go, documents, SceneVisualKind::Document))) return false;
     }

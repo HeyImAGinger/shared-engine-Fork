@@ -365,14 +365,16 @@ void SingleWindowLiveHost::EmitPerfHeartbeat(std::uint64_t now_ns, std::size_t l
         const int n2 = std::snprintf(
             buf + len, sizeof(buf) - static_cast<std::size_t>(len),
             " unloads=%llu upload_buf_sup=%llu anim_held=%llu anim_clamped=%llu sprites_evicted=%llu sprites_live=%d"
-            " minimized=%d",
+            " minimized=%d switches=%llu switch_max_ms=%.2f",
             static_cast<unsigned long long>(rt_st.periodic_unloads + rt_st.close_unloads),
             static_cast<unsigned long long>(rt_st.async_upload_buffer_writes_suppressed),
             static_cast<unsigned long long>(ap_st.held_unrendered),
             static_cast<unsigned long long>(ap_st.clamped_buffered),
             static_cast<unsigned long long>(ui_st.sprite_keys_evicted),
             ui_st.last_sprite_cache_count,
-            win_minimized ? 1 : 0);
+            win_minimized ? 1 : 0,
+            static_cast<unsigned long long>(perf_.switches_total),
+            static_cast<double>(perf_.max_switch_ns) / 1'000'000.0);
         if (n2 > 0) len += n2;
     }
     if (um.available && len > 0 && static_cast<std::size_t>(len) < sizeof(buf)) {
@@ -656,9 +658,10 @@ void SingleWindowLiveHost::UpdatePresentation(const core::diagnostics::FrameObse
         if (!surface.HasExplicitHandles()) {
             continue;
         }
-        // Hidden secondary scenes have their camera and renderers off; SetSessionViewVisible
-        // reconciles their private layers synchronously before displaying them. Keep periodic
-        // hidden-scene layer repair only when the primary (layer 0) camera is visible.
+        // Hidden secondary scenes have their cameras off (and renderers isolated on disjoint
+        // layers on neutral hosts); SetSessionViewVisible reconciles their private layers
+        // synchronously before displaying them. Keep periodic hidden-scene layer repair only
+        // when the primary (layer 0) camera is visible.
         // On a visible secondary slot, new roots and entity/clone hooks are layered immediately
         // every frame while safety-net full child sweeps run every 15 frames (~4 Hz) to minimize
         // recurring Component[] managed array allocations that pressure Boehm GC.
@@ -704,7 +707,7 @@ void SingleWindowLiveHost::UpdatePresentation(const core::diagnostics::FrameObse
             const auto prior = *slot.render_probe_frame;
             const bool consecutive = input.engine_frame_token == prior + 1;
             const bool rendered = consecutive && projection_backend_->HasConfirmedCameraRender(surface, prior);
-            if (!rendered || slot.render_probe_remaining == 8) {
+            if (!rendered || (verbose_switch_logs_ && slot.render_probe_remaining == 8)) {
                 LogLine("projection=post_switch slot=" + std::to_string(i) +
                         " frame=" + std::to_string(prior) +
                         " render=" + (!consecutive ? "unmeasured" : rendered ? "confirmed" : "missing") +
@@ -830,16 +833,28 @@ void SingleWindowLiveHost::UpdatePresentation(const core::diagnostics::FrameObse
     poll_close(close_trigger_, "diagnostic");
 
     if (valid) {
+        auto record_switch_timing = [&](std::chrono::steady_clock::time_point t0) {
+            const auto dt_ns = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count());
+            ++perf_.switches_total;
+            perf_.switch_wall_ns += dt_ns;
+            if (dt_ns > perf_.max_switch_ns) perf_.max_switch_ns = dt_ns;
+        };
         bool manual_switch_attempted = false;
         auto poll_select = [&](bootstrap::presentation::ISessionSelectionTrigger* trigger, const char* source) {
             if (!trigger) return;
+            const auto sw_t0 = std::chrono::steady_clock::now();
             if (const auto sw = presentation_->Coordinator().PollSelectionTrigger(*trigger, input.timestamp_ns)) {
                 manual_switch_attempted = true;
-                LogLine(std::string("focus=switch_result source=") + source +
-                        " ok=" + (sw->succeeded ? "1" : "0") +
-                        " active=" + std::to_string(sw->active_session.id.value) +
-                        " map_revision=" + (sw->map_revision ? std::to_string(*sw->map_revision) : "unavailable") +
-                        " audio=" + AudioResult(sw->audio_status) + " detail=" + sw->detail);
+                record_switch_timing(sw_t0);
+                if (!sw->succeeded || verbose_switch_logs_) {
+                    LogLine(std::string("focus=switch_result source=") + source +
+                            " ok=" + (sw->succeeded ? "1" : "0") +
+                            " active=" + std::to_string(sw->active_session.id.value) +
+                            " map_revision=" + (sw->map_revision ? std::to_string(*sw->map_revision) : "unavailable") +
+                            " audio=" + AudioResult(sw->audio_status) + " detail=" + sw->detail);
+                }
             }
         };
         poll_select(&presentation_->AccountsUi(), "ui");
@@ -855,13 +870,17 @@ void SingleWindowLiveHost::UpdatePresentation(const core::diagnostics::FrameObse
                         ToCoreSlotPhase(target_slot.phase), target_slot.close_requested,
                         target_slot.session_key, *Registry());
                     if (switchable && target_slot.session_key != presentation_->Viewport().AttachedSession()) {
+                        const auto sw_t0 = std::chrono::steady_clock::now();
                         const auto sw = presentation_->Coordinator().SwitchToSession(
                             target_slot.session_key, input.timestamp_ns);
-                        LogLine(std::string("focus=switch_result source=game_focus") +
-                                " ok=" + (sw.succeeded ? "1" : "0") +
-                                " active=" + std::to_string(sw.active_session.id.value) +
-                                " map_revision=" + (sw.map_revision ? std::to_string(*sw.map_revision) : "unavailable") +
-                                " audio=" + AudioResult(sw.audio_status) + " detail=" + sw.detail);
+                        record_switch_timing(sw_t0);
+                        if (!sw.succeeded || verbose_switch_logs_) {
+                            LogLine(std::string("focus=switch_result source=game_focus") +
+                                    " ok=" + (sw.succeeded ? "1" : "0") +
+                                    " active=" + std::to_string(sw.active_session.id.value) +
+                                    " map_revision=" + (sw.map_revision ? std::to_string(*sw.map_revision) : "unavailable") +
+                                    " audio=" + AudioResult(sw.audio_status) + " detail=" + sw.detail);
+                        }
                     }
                 }
             }
@@ -1002,17 +1021,13 @@ bool SingleWindowLiveHost::SetSessionViewVisible(core::sessions::SessionKey key,
                 context, context ? context->EnterSlotContext(i) : 0u);
             if (context && context->ActiveContextSlot() != i) return false;
             bool ok = true;
-            if (visible) {
-                if (i > 0) {
-                    // Reconcile any objects spawned while hidden onto this slot's private layer
-                    // before enabling its camera and restoring its renderers.
-                    ok = projection_backend_->SyncSessionSceneLayers(surface);
-                } else {
-                    for (std::size_t j = 1; j < kMaxSlots; ++j) {
-                        if (ViewAt(j).HasExplicitHandles()) {
-                            ok = projection_backend_->SyncSessionSceneLayers(surface);
-                            break;
-                        }
+            if (visible && i == 0u) {
+                // ApplyVisibility already runs SyncSessionSceneLayers for owned secondary views;
+                // only the non-owned primary view needs an explicit layer pass here.
+                for (std::size_t j = 1; j < kMaxSlots; ++j) {
+                    if (ViewAt(j).HasExplicitHandles()) {
+                        ok = projection_backend_->SyncSessionSceneLayers(surface);
+                        break;
                     }
                 }
             }
@@ -1025,7 +1040,6 @@ bool SingleWindowLiveHost::SetSessionViewVisible(core::sessions::SessionKey key,
             if (ok && visible && projection_backend_->IsRenderObserverActive()) {
                 slot.render_probe_frame = current_engine_frame_;
                 slot.render_probe_remaining = 8;
-                slot.next_ui_sample = 0;
             }
             if (ok && visible && host_composition_) {
                 host_composition_->FrameCoordinator().SetFocusedSession(key);
@@ -1046,62 +1060,66 @@ bool SingleWindowLiveHost::SetSessionViewVisible(core::sessions::SessionKey key,
                     LogLine("focus=visible_sync_error slot=" + std::to_string(AccountNumber(i)) +
                             " mask=" + std::to_string(err_mask));
                 }
-                for (std::size_t j = 0; j < kMaxSlots; ++j) {
-                    if (!ViewAt(j).HasExplicitHandles()) continue;
-                    const auto state = secondary_bootstrap_->InspectInteraction(j);
-                    const auto population = secondary_bootstrap_->InspectPopulation(j);
-                    LogLine("interaction=focus slot=" + std::to_string(AccountNumber(j)) +
-                            " visible=" + (j == i ? "1" : "0") +
-                            " manager_bound=" + (state.manager_bound ? "1" : "0") +
-                            " blocker_registered=" + (state.blocker_registered ? "1" : "0") +
-                            " cursor_skipped=" + std::to_string(state.cursor_updates_skipped) +
-                            " character_entries=" + std::to_string(state.character_entries) +
-                            " preview_inline_errors=" + std::to_string(population.preview_inline_errors) +
-                            " preview_inline=" + std::to_string(population.preview_inline_runs) +
-                            " minimap_updates=" + std::to_string(population.minimap_updates) +
-                            " minimap_world_starts=" + std::to_string(population.minimap_world_starts) +
-                            " minimap_world_errors=" + std::to_string(population.minimap_world_errors) +
-                            " minimap_draws=" + std::to_string(population.minimap_draws) +
-                            " minimap_draws_before_layout=" + std::to_string(population.minimap_draws_before_layout) +
-                            " minimap_empty_draws=" + std::to_string(population.minimap_empty_draws) +
-                            " minimap_filter_resumes=" + std::to_string(population.minimap_filter_resumes) +
-                            " minimap_filter_redirects=" + std::to_string(population.minimap_filter_redirects) +
-                            " cartography_draws=" + std::to_string(population.cartography_draws) +
-                            " cartography_redirects=" + std::to_string(population.cartography_redirects) +
-                            " cell_updates=" + std::to_string(population.cell_updates) +
-                            " cell_removals=" + std::to_string(population.cell_removals) +
-                            " cell_unresolved=" + std::to_string(population.cell_unresolved) +
-                            " population_resolved=" + std::to_string(population.resolved) +
-                            " population_unresolved=" + std::to_string(population.unresolved) +
-                            " looks_recovered=" + std::to_string(population.looks_recovered) +
-                            " entities_deferred=" + std::to_string(population.entities_deferred) +
-                            " entities_replayed=" + std::to_string(population.entities_replayed));
+                if (verbose_switch_logs_) {
+                    for (std::size_t j = 0; j < kMaxSlots; ++j) {
+                        if (!ViewAt(j).HasExplicitHandles()) continue;
+                        const auto state = secondary_bootstrap_->InspectInteraction(j);
+                        const auto population = secondary_bootstrap_->InspectPopulation(j);
+                        LogLine("interaction=focus slot=" + std::to_string(AccountNumber(j)) +
+                                " visible=" + (j == i ? "1" : "0") +
+                                " manager_bound=" + (state.manager_bound ? "1" : "0") +
+                                " blocker_registered=" + (state.blocker_registered ? "1" : "0") +
+                                " cursor_skipped=" + std::to_string(state.cursor_updates_skipped) +
+                                " character_entries=" + std::to_string(state.character_entries) +
+                                " preview_inline_errors=" + std::to_string(population.preview_inline_errors) +
+                                " preview_inline=" + std::to_string(population.preview_inline_runs) +
+                                " minimap_updates=" + std::to_string(population.minimap_updates) +
+                                " minimap_world_starts=" + std::to_string(population.minimap_world_starts) +
+                                " minimap_world_errors=" + std::to_string(population.minimap_world_errors) +
+                                " minimap_draws=" + std::to_string(population.minimap_draws) +
+                                " minimap_draws_before_layout=" + std::to_string(population.minimap_draws_before_layout) +
+                                " minimap_empty_draws=" + std::to_string(population.minimap_empty_draws) +
+                                " minimap_filter_resumes=" + std::to_string(population.minimap_filter_resumes) +
+                                " minimap_filter_redirects=" + std::to_string(population.minimap_filter_redirects) +
+                                " cartography_draws=" + std::to_string(population.cartography_draws) +
+                                " cartography_redirects=" + std::to_string(population.cartography_redirects) +
+                                " cell_updates=" + std::to_string(population.cell_updates) +
+                                " cell_removals=" + std::to_string(population.cell_removals) +
+                                " cell_unresolved=" + std::to_string(population.cell_unresolved) +
+                                " population_resolved=" + std::to_string(population.resolved) +
+                                " population_unresolved=" + std::to_string(population.unresolved) +
+                                " looks_recovered=" + std::to_string(population.looks_recovered) +
+                                " entities_deferred=" + std::to_string(population.entities_deferred) +
+                                " entities_replayed=" + std::to_string(population.entities_replayed));
+                    }
+                    const auto ar = secondary_bootstrap_->InspectAssetRetention();
+                    LogLine("runtime=isolation_guards slot_refreshes_routed=" +
+                            std::to_string(secondary_bootstrap_->SlotRefreshesRoutedCount()) +
+                            " anim_cleanups=" + std::to_string(ar.cleanups_guarded) +
+                            " anim_protected=" + std::to_string(ar.live_assets_protected) +
+                            " anim_excess=" + std::to_string(ar.excess_duplicates_released) +
+                            " anim_released=" + std::to_string(ar.deferred_assets_released) +
+                            " anim_deferred_now=" + std::to_string(secondary_bootstrap_->DeferredAnimatedAssetCount()) +
+                            " pop_pending_now=" + std::to_string(secondary_bootstrap_->PendingEntityPopulationCount()));
                 }
-                const auto ar = secondary_bootstrap_->InspectAssetRetention();
-                LogLine("runtime=isolation_guards slot_refreshes_routed=" +
-                        std::to_string(secondary_bootstrap_->SlotRefreshesRoutedCount()) +
-                        " anim_cleanups=" + std::to_string(ar.cleanups_guarded) +
-                        " anim_protected=" + std::to_string(ar.live_assets_protected) +
-                        " anim_excess=" + std::to_string(ar.excess_duplicates_released) +
-                        " anim_released=" + std::to_string(ar.deferred_assets_released) +
-                        " anim_deferred_now=" + std::to_string(secondary_bootstrap_->DeferredAnimatedAssetCount()) +
-                        " pop_pending_now=" + std::to_string(secondary_bootstrap_->PendingEntityPopulationCount()));
             }
-            LogLine(std::string("projection=set_visible session=") + std::to_string(key.id.value) +
-                    " visible=" + (visible ? "1" : "0") + " ok=" + (ok ? "1" : "0") +
-                    " layer=" + std::to_string(surface.isolated_layer) +
-                    " scene=" + std::to_string(surface.scene) +
-                    " mask=" + std::to_string(surface.culling_mask) +
-                    " hidden_roots=" + std::to_string(surface.last_hidden_root_count) +
-                    " hidden_renderers=" + std::to_string(surface.last_hidden_renderer_count) +
-                    " hidden_canvases=" + std::to_string(surface.last_hidden_canvas_count) +
-                    " camera_canvases=" + std::to_string(surface.camera_canvas_count) +
-                    " canvas_routing=" + (projection_backend_->CanRouteCanvases() ? "1" : "0") +
-                    " layout_preserved=" + (projection_backend_->CanKeepLayout() ? "1" : "0") +
-                    " input_control=" + (projection_backend_->CanPauseInput() ? "1" : "0") +
-                    " paused_inputs=" + std::to_string(surface.paused_inputs.size()) +
-                    " hidden_documents=" + std::to_string(surface.last_hidden_document_count) +
-                    " layered_roots=" + std::to_string(surface.last_layered_root_count));
+            if (!ok || verbose_switch_logs_) {
+                LogLine(std::string("projection=set_visible session=") + std::to_string(key.id.value) +
+                        " visible=" + (visible ? "1" : "0") + " ok=" + (ok ? "1" : "0") +
+                        " layer=" + std::to_string(surface.isolated_layer) +
+                        " scene=" + std::to_string(surface.scene) +
+                        " mask=" + std::to_string(surface.culling_mask) +
+                        " hidden_roots=" + std::to_string(surface.last_hidden_root_count) +
+                        " hidden_renderers=" + std::to_string(surface.last_hidden_renderer_count) +
+                        " hidden_canvases=" + std::to_string(surface.last_hidden_canvas_count) +
+                        " camera_canvases=" + std::to_string(surface.camera_canvas_count) +
+                        " canvas_routing=" + (projection_backend_->CanRouteCanvases() ? "1" : "0") +
+                        " layout_preserved=" + (projection_backend_->CanKeepLayout() ? "1" : "0") +
+                        " input_control=" + (projection_backend_->CanPauseInput() ? "1" : "0") +
+                        " paused_inputs=" + std::to_string(surface.paused_inputs.size()) +
+                        " hidden_documents=" + std::to_string(surface.last_hidden_document_count) +
+                        " layered_roots=" + std::to_string(surface.last_layered_root_count));
+            }
             return ok;
         }
     }

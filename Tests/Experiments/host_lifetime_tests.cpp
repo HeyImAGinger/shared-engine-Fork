@@ -2321,6 +2321,7 @@ struct HostLifetimeTest {
 
         REQUIRE(content.find("perf_heartbeat uptime_s=300 accounts=3") != std::string::npos);
         REQUIRE(content.find("perf_heartbeat uptime_s=600 accounts=5") != std::string::npos);
+        REQUIRE(content.find("switches=0 switch_max_ms=0.00") != std::string::npos);
         REQUIRE(content.find("expired_callbacks=0 delegate_entries=0") != std::string::npos);
         REQUIRE(content.find("gc_min_mb=-1.0 gc_samples=0") != std::string::npos);
         REQUIRE(content.find("gc_min_mb=12.0 gc_samples=3") != std::string::npos);
@@ -2361,6 +2362,28 @@ struct HostLifetimeTest {
         REQUIRE(text.find("host=profile_rejected status=MissingRequiredObservation") != std::string::npos);
         std::filesystem::remove_all(client_dir, ec);
     }
+    static void SwitchLoggingQuietByDefault() {
+        SingleWindowLiveHost host;
+        REQUIRE(!host.verbose_switch_logs_);
+        REQUIRE(host.perf_.switches_total == 0u);
+        REQUIRE(host.perf_.switch_wall_ns == 0u);
+        REQUIRE(host.perf_.max_switch_ns == 0u);
+        host.perf_.switches_total = 4u;
+        host.perf_.switch_wall_ns = 8'000'000ull;
+        host.perf_.max_switch_ns = 3'500'000ull;
+        const auto dir = std::filesystem::temp_directory_path() /
+            ("sw_swlog_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::error_code ec;
+        REQUIRE(std::filesystem::create_directory(dir));
+        host.log_path_ = dir / "single-window-host.log";
+        host.EmitPerfHeartbeat(300'000'000'000ull, 8u);
+        std::ifstream in(host.log_path_, std::ios::binary);
+        REQUIRE(in.is_open());
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        std::filesystem::remove_all(dir, ec);
+        REQUIRE(text.find("switches=4 switch_max_ms=3.50") != std::string::npos);
+    }
 };
 }
 
@@ -2395,5 +2418,6 @@ int main() {
     single_window::experiments::host::HostLifetimeTest::PeriodicMaintenanceAndPerfHeartbeat();
     single_window::experiments::host::HostLifetimeTest::OptInMemoryProfile();
     single_window::experiments::host::HostLifetimeTest::HostLogResidesInSharedEngineLogsDirectory();
+    single_window::experiments::host::HostLifetimeTest::SwitchLoggingQuietByDefault();
     std::cout << "PASS: experiments_host_lifetime\n";
 }

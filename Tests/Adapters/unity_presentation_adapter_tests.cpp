@@ -1765,6 +1765,205 @@ void TestSceneVisibilityHoistedTypesAndCachedRawHandles() {
     REQUIRE(backend.ReleaseCapturedPrimaryView(*primary));
 }
 
+void TestSkipRendererHidingForIsolatedViews() {
+    FakeUnityWorld world{};
+    world.Reset();
+    g_world = &world;
+
+    struct SimpleRoot { std::int32_t layer = 0; bool enabled = true; };
+    struct SimpleList { std::vector<void*> items; };
+    struct FakeArray1 { std::uintptr_t hdr[4]{0, 0, 0, 1}; void* items[1]{nullptr}; };
+
+    static std::vector<SimpleRoot> roots;
+    static SimpleRoot overlay_canvas{};
+    static SimpleRoot extra_doc{};
+    static SimpleList root_list{};
+    static FakeArray1 rend_arr{};
+    static FakeArray1 canvas_arr{};
+    static FakeArray1 doc_arr{};
+    static FakeArray1 empty_arr{};
+    static int rend_cls_tag = 1;
+    static int canvas_cls_tag = 2;
+    static int s_renderer_scans = 0;
+    static UnitySceneHandle target_scene = 2;
+
+    roots.clear();
+    roots.resize(4u);
+    overlay_canvas = {0, true};
+    extra_doc = {0, true};
+    root_list.items.clear();
+    for (auto& r : roots) root_list.items.push_back(&r);
+    rend_arr.hdr[3] = 1;
+    canvas_arr.hdr[3] = 1;
+    canvas_arr.items[0] = &overlay_canvas;
+    doc_arr.hdr[3] = 1;
+    doc_arr.items[0] = &extra_doc;
+    empty_arr.hdr[3] = 0;
+    s_renderer_scans = 0;
+    target_scene = 2;
+
+    auto bindings = MakeFakeBindings(world);
+    static auto orig_is_alive = bindings.object_is_alive;
+    static auto orig_get_scene = bindings.game_object_get_scene;
+    static auto orig_beh_get = bindings.behaviour_get_enabled;
+    static auto orig_beh_set = bindings.behaviour_set_enabled;
+    static auto orig_array_len = bindings.array_length;
+    static auto orig_obj_new = bindings.object_new;
+    static auto orig_invoke = bindings.runtime_invoke;
+    orig_is_alive = bindings.object_is_alive;
+    orig_get_scene = bindings.game_object_get_scene;
+    orig_beh_get = bindings.behaviour_get_enabled;
+    orig_beh_set = bindings.behaviour_set_enabled;
+    orig_array_len = bindings.array_length;
+    orig_obj_new = bindings.object_new;
+    orig_invoke = bindings.runtime_invoke;
+
+    auto is_local_obj = [](void* p) {
+        if (p == &overlay_canvas || p == &extra_doc) return true;
+        const auto addr = reinterpret_cast<std::uintptr_t>(p);
+        const auto lo = reinterpret_cast<std::uintptr_t>(roots.data());
+        const auto hi = reinterpret_cast<std::uintptr_t>(roots.data() + roots.size());
+        return addr >= lo && addr < hi;
+    };
+    static decltype(is_local_obj) s_is_local = is_local_obj;
+
+    bindings.renderer_class = &rend_cls_tag;
+    bindings.canvas_class = &canvas_cls_tag;
+    bindings.object_is_alive = [](void* obj, const void* m) -> bool {
+        return s_is_local(obj) ? true : orig_is_alive(obj, m);
+    };
+    bindings.game_object_get_scene = [](void* go, const void* m) -> UnitySceneHandle {
+        return s_is_local(go) ? target_scene : orig_get_scene(go, m);
+    };
+    bindings.component_get_game_object = [](void* comp, const void*) -> void* { return comp; };
+    bindings.game_object_get_layer = [](void* go, const void*) -> std::int32_t {
+        return s_is_local(go) ? static_cast<SimpleRoot*>(go)->layer : 0;
+    };
+    bindings.game_object_set_layer = [](void* go, std::int32_t l, const void*) {
+        if (s_is_local(go)) static_cast<SimpleRoot*>(go)->layer = l;
+    };
+    bindings.renderer_get_enabled = [](void* comp, const void*) -> bool {
+        return s_is_local(comp) ? static_cast<SimpleRoot*>(comp)->enabled : false;
+    };
+    bindings.renderer_set_enabled = [](void* comp, bool v, const void*) {
+        if (s_is_local(comp)) static_cast<SimpleRoot*>(comp)->enabled = v;
+    };
+    bindings.behaviour_get_enabled = [](void* b, const void* m) -> bool {
+        if (b == &overlay_canvas || b == &extra_doc) return static_cast<SimpleRoot*>(b)->enabled;
+        return orig_beh_get(b, m);
+    };
+    bindings.behaviour_set_enabled = [](void* b, bool v, const void* m) {
+        if (b == &overlay_canvas || b == &extra_doc) static_cast<SimpleRoot*>(b)->enabled = v;
+        else orig_beh_set(b, v, m);
+    };
+    bindings.array_length = [](void* arr) -> std::uint32_t {
+        if (arr == &rend_arr || arr == &canvas_arr || arr == &doc_arr || arr == &empty_arr) {
+            return static_cast<std::uint32_t>(static_cast<FakeArray1*>(arr)->hdr[3]);
+        }
+        return orig_array_len(arr);
+    };
+    bindings.get_components_in_children = [](void* go, void* sys_type, bool, const void*) -> void* {
+        if (sys_type == &rend_cls_tag) {
+            ++s_renderer_scans;
+            rend_arr.items[0] = go;
+            return &rend_arr;
+        }
+        if (sys_type == &canvas_cls_tag) {
+            return go == &roots[0] ? &canvas_arr : &empty_arr;
+        }
+        return &empty_arr;
+    };
+    bindings.game_object_list_class = &root_list;
+    static int list_ctor_tag = 88;
+    bindings.game_object_list_ctor = &list_ctor_tag;
+    bindings.object_new = [](void* cls) -> void* {
+        return cls == &root_list ? &root_list : orig_obj_new(cls);
+    };
+    bindings.runtime_invoke = [](const void* m, void* obj, void** p, void** exc) -> void* {
+        if (m == &list_ctor_tag) {
+            if (exc) *exc = nullptr;
+            return nullptr;
+        }
+        return orig_invoke(m, obj, p, exc);
+    };
+    bindings.scene_get_root_count = [](UnitySceneHandle*, const void*) -> std::int32_t {
+        return static_cast<std::int32_t>(roots.size());
+    };
+    bindings.scene_get_root_game_objects = [](UnitySceneHandle*, void* list, const void*) {
+        auto* l = static_cast<SimpleList*>(list);
+        l->items.clear();
+        for (auto& r : roots) l->items.push_back(&r);
+    };
+    bindings.game_object_list_get_count = [](void* list, const void*) -> std::int32_t {
+        return static_cast<std::int32_t>(static_cast<SimpleList*>(list)->items.size());
+    };
+    bindings.game_object_list_get_item = [](void* list, std::int32_t i, const void*) -> void* {
+        return static_cast<SimpleList*>(list)->items[static_cast<std::size_t>(i)];
+    };
+    bindings.game_object_list_clear = [](void* list, const void*) {
+        static_cast<SimpleList*>(list)->items.clear();
+    };
+
+    {
+        UnityViewProjectionBackend backend(bindings);
+        backend.SetSkipRendererHidingForIsolatedViews(true);
+        REQUIRE(backend.SkipsRendererHidingForIsolatedViews());
+        auto primary = backend.CapturePrimaryViewOnce();
+        REQUIRE(primary.has_value());
+        SceneTeardownStatus td{};
+        auto sec = backend.CreateIsolatedSessionView("NeutralSlot", *primary, td, nullptr, 1u);
+        REQUIRE(sec.has_value());
+        target_scene = sec->scene;
+
+        // Showing then hiding an isolated secondary view must skip Renderer scans/hiding
+        // while still disabling unrouted Canvas overlays and restoring them on show.
+        REQUIRE(backend.ApplyVisibility(*sec, true));
+        REQUIRE(overlay_canvas.enabled);
+        const auto handles_visible = world.gc_handles.size();
+        s_renderer_scans = 0;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            s_renderer_scans = 0;
+            REQUIRE(backend.ApplyVisibility(*sec, false));
+            REQUIRE(s_renderer_scans == 0);
+            REQUIRE(sec->last_hidden_renderer_count == 0u);
+            REQUIRE(sec->last_hidden_canvas_count == 1u);
+            REQUIRE(!overlay_canvas.enabled);
+            for (const auto& r : roots) {
+                REQUIRE(r.enabled);
+            }
+            REQUIRE(backend.ApplyVisibility(*sec, true));
+            REQUIRE(overlay_canvas.enabled);
+            REQUIRE(sec->hidden_visuals.empty());
+            REQUIRE(world.gc_handles.size() == handles_visible);
+        }
+
+        // Primary non-owned view must still hide its Renderers even when the isolated flag is enabled.
+        target_scene = primary->scene;
+        s_renderer_scans = 0;
+        REQUIRE(backend.ApplyVisibility(*primary, false));
+        REQUIRE(s_renderer_scans == static_cast<int>(roots.size()));
+        REQUIRE(primary->last_hidden_renderer_count == roots.size());
+        for (const auto& r : roots) {
+            REQUIRE(!r.enabled);
+        }
+        REQUIRE(backend.ApplyVisibility(*primary, true));
+        for (const auto& r : roots) {
+            REQUIRE(r.enabled);
+        }
+
+        // Destroying an isolated view still disables Renderers and Canvases via SuppressDyingSceneOverlays.
+        target_scene = sec->scene;
+        auto destroy_td = backend.BeginDestroyIsolatedSessionView(*sec);
+        REQUIRE(destroy_td.scene_unload_requested);
+        REQUIRE(!overlay_canvas.enabled);
+        for (const auto& r : roots) {
+            REQUIRE(!r.enabled);
+        }
+        REQUIRE(backend.ReleaseCapturedPrimaryView(*primary));
+    }
+    REQUIRE(world.gc_handles.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -1780,6 +1979,7 @@ int main() {
     TestEndCameraRenderingEventSubscription();
     TestBeginCameraRenderingEventSubscriptionAndRollback();
     TestSceneVisibilityHoistedTypesAndCachedRawHandles();
+    TestSkipRendererHidingForIsolatedViews();
     std::cout << "PASS: adapters_presentation_unity\n";
     return 0;
 }

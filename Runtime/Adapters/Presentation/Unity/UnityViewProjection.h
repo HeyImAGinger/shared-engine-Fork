@@ -460,6 +460,16 @@ public:
     // Readback only. Enabled components cannot establish that URP rendered a frame.
     bool HasVisibleTargets(const ExplicitUnityView& view) const noexcept;
     bool ApplyVisibility(ExplicitUnityView& view, bool visible) const noexcept;
+    // Neutral hosts keep the primary layer-0 camera permanently disabled and render each
+    // secondary session exclusively on its disjoint culling layer, so disabling/restoring
+    // hundreds of Renderer components on every tab switch is unnecessary (Canvas overlays,
+    // auxiliary UIDocuments, and PlayerInputs remain suppressed while hidden).
+    void SetSkipRendererHidingForIsolatedViews(bool skip) noexcept {
+        skip_isolated_renderer_hiding_ = skip;
+    }
+    bool SkipsRendererHidingForIsolatedViews() const noexcept {
+        return skip_isolated_renderer_hiding_;
+    }
     using BeginCameraRenderingCallback = void (*)(void* camera, void* user_data) noexcept;
 
     bool EnableRunInBackground() const noexcept;
@@ -544,6 +554,10 @@ private:
     void ReleaseHiddenVisualHandles(ExplicitUnityView& view) const noexcept;
     void SuppressDyingSceneOverlays(const ExplicitUnityView& view) const noexcept;
     bool OwnsSceneComponent(const ExplicitUnityView& view, void* component) const noexcept;
+    bool ShouldSkipRendererHiding(const ExplicitUnityView& view) const noexcept {
+        return skip_isolated_renderer_hiding_ && view.owns_unity_objects &&
+            view.isolated_layer >= kFirstSecondaryLayer && view.isolated_layer <= kMaxSecondaryLayer;
+    }
     bool PauseSceneInputs(ExplicitUnityView& view, void* roots, std::int32_t start_index, std::int32_t count) const;
     bool ReleaseSceneInputs(ExplicitUnityView& view, bool resume) const noexcept;
     bool RefreshHiddenVisuals(ExplicitUnityView& view, void* roots, std::int32_t count) const;
@@ -553,6 +567,7 @@ private:
     UnityViewProjectionBindings bindings_{};
     SceneIsolationBackendKind isolation_kind_ = SceneIsolationBackendKind::Unavailable;
     bool resolved_ = false;
+    bool skip_isolated_renderer_hiding_ = false;
     bool render_observer_active_ = false;
     std::uint64_t observed_frame_token_ = 0u;
     std::uintptr_t begin_camera_delegate_gchandle_ = 0u;

@@ -51,14 +51,31 @@ void DofusAccountsUiAdapter::DetachWidget() noexcept {
 
 void DofusAccountsUiAdapter::ShiftWidgetManagerLeftOfGameMenu(void* root) noexcept {
     if (!root || gamemenu_btn_gch_ == 0u) return;
-    void* wm = FindElementByName(b_, root, elements_.widget_menu.c_str(), 10);
+    void* wm = ResolveCachedElement(cached_widget_menu_gch_, root);
     if (!wm) {
-        if (void* bm = FindElementByName(b_, root, elements_.maximize_button.c_str(), 10)) {
-            void* exc = nullptr;
-            wm = b_.runtime_invoke(b_.ve_get_parent, bm, nullptr, &exc);
+        wm = FindElementByName(b_, root, elements_.widget_menu.c_str(), 10);
+        if (!wm) {
+            if (void* bm = FindElementByName(b_, root, elements_.maximize_button.c_str(), 10)) {
+                void* exc = nullptr;
+                wm = b_.runtime_invoke(b_.ve_get_parent, bm, nullptr, &exc);
+            }
+        }
+        if (wm) {
+            CacheElementHandle(cached_widget_menu_gch_, wm);
         }
     }
     if (!wm) return;
+
+    if (wm == shifted_widget_menu_raw_) {
+        if (widget_menu_settle_ticks_ > 0) {
+            --widget_menu_settle_ticks_;
+            return;
+        }
+        if (--widget_menu_recheck_cooldown_ > 0) {
+            return;
+        }
+        widget_menu_recheck_cooldown_ = 15;
+    }
 
     void* exc = nullptr;
     void* gm_box = nullptr;
@@ -100,12 +117,8 @@ void DofusAccountsUiAdapter::ShiftWidgetManagerLeftOfGameMenu(void* root) noexce
             shifted_widget_menu_raw_ = wm;
             widget_menu_mr_ = init_mr;
             widget_menu_settle_ticks_ = 2;
+            widget_menu_recheck_cooldown_ = 15;
         }
-        return;
-    }
-
-    if (widget_menu_settle_ticks_ > 0) {
-        --widget_menu_settle_ticks_;
         return;
     }
 
@@ -116,6 +129,7 @@ void DofusAccountsUiAdapter::ShiftWidgetManagerLeftOfGameMenu(void* root) noexce
                 SetSt(b_, st, b_.st_mar_r, Px(next_mr));
                 widget_menu_mr_ = next_mr;
                 widget_menu_settle_ticks_ = 2;
+                widget_menu_recheck_cooldown_ = 15;
             }
         }
     }

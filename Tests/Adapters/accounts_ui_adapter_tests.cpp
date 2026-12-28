@@ -378,8 +378,8 @@ struct AccountsUiAdapterProbe {
         CHECK(adapter.HandleWindowMessage(desktop, WM_LBUTTONUP, 0, btn_pos) == 42);
         CHECK(!adapter.queued_events_.toggle_menu);
 
-        // Regression: WM_ACTIVATE(WA_CLICKACTIVE) without WM_SETFOCUS restores OS focus
-        // and allows clicking the GameMenuButton immediately.
+        // Regression: WM_ACTIVATE(WA_INACTIVE) revokes focus, and WM_ACTIVATE(WA_CLICKACTIVE)
+        // restores focus so clicking the Accounts button works even if WM_SETFOCUS is absent.
         seed_layout();
         adapter.input_ready_ = true;
         CHECK(adapter.HandleWindowMessage(desktop, WM_ACTIVATE, WA_INACTIVE, 0) == 42);
@@ -619,6 +619,73 @@ struct AccountsUiAdapterProbe {
         adapter.rendered_accounts_[1].look_gchandle = 9002u;
         CHECK(adapter.ComputeMenuFingerprint() == fp_with_look);
     }
+
+    static void CheckCachedUiAnchorsAndHandleCleanup() {
+        DofusAccountsUiAdapter adapter;
+        static int get_parent_tok = 1;
+        static int get_panel_tok = 2;
+        static int panel_a = 10;
+        static int panel_b = 20;
+        static int root_a = 30;
+        static int elem_attached = 40;
+        static int elem_detached = 50;
+        static int elem_other_panel = 60;
+        static int freed_handles = 0;
+        static int alloc_handles = 0;
+        freed_handles = 0;
+        alloc_handles = 0;
+
+        auto& api = adapter.b_;
+        api.ve_get_parent = &get_parent_tok;
+        api.ve_get_panel = &get_panel_tok;
+        api.runtime_invoke = [](const void* m, void* obj, void**, void** exc) -> void* {
+            if (exc) *exc = nullptr;
+            if (m == &get_parent_tok) {
+                return obj == &elem_detached ? nullptr : &root_a;
+            }
+            if (m == &get_panel_tok) {
+                if (obj == &root_a || obj == &elem_attached) return &panel_a;
+                if (obj == &elem_other_panel) return &panel_b;
+                return nullptr;
+            }
+            return nullptr;
+        };
+        api.gchandle_new = [](void* obj, bool) -> std::uintptr_t {
+            ++alloc_handles;
+            return reinterpret_cast<std::uintptr_t>(obj);
+        };
+        api.gchandle_get_target = [](std::uintptr_t h) -> void* {
+            return reinterpret_cast<void*>(h);
+        };
+        api.gchandle_free = [](std::uintptr_t) {
+            ++freed_handles;
+        };
+
+        CHECK(adapter.IsElementAttachedToRoot(&elem_attached, &root_a));
+        CHECK(!adapter.IsElementAttachedToRoot(&elem_detached, &root_a));
+        CHECK(!adapter.IsElementAttachedToRoot(&elem_other_panel, &root_a));
+
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            adapter.CacheElementHandle(adapter.cached_sibling_win_gch_, &elem_attached);
+            adapter.CacheElementHandle(adapter.cached_hud_anchor_gch_, &elem_attached);
+            adapter.CacheElementHandle(adapter.cached_widget_menu_gch_, &elem_other_panel);
+            CHECK(adapter.ResolveCachedElement(adapter.cached_sibling_win_gch_, &root_a) == &elem_attached);
+            // Stale panel element must automatically invalidate and release its GC handle.
+            CHECK(adapter.ResolveCachedElement(adapter.cached_widget_menu_gch_, &root_a) == nullptr);
+            CHECK(adapter.cached_widget_menu_gch_ == 0u);
+            adapter.CacheElementHandle(adapter.cached_widget_menu_gch_, &elem_attached);
+
+            adapter.session_caches_[a].hud_anchor_gch = api.gchandle_new(&elem_attached, false);
+            adapter.OnSessionClosed(a, 0u);
+            CHECK(adapter.session_caches_.find(a) == adapter.session_caches_.end());
+
+            adapter.DetachFromActiveDocument();
+            CHECK(adapter.cached_sibling_win_gch_ == 0u);
+            CHECK(adapter.cached_hud_anchor_gch_ == 0u);
+            CHECK(adapter.cached_widget_menu_gch_ == 0u);
+        }
+        CHECK(alloc_handles == freed_handles);
+    }
 };
 
 }  // namespace single_window::adapters::presentation::dofus
@@ -643,6 +710,7 @@ int main() {
     AccountsUiAdapterProbe::CheckTabRetirement();
     AccountsUiAdapterProbe::CheckMiddleClickOwnership();
     AccountsUiAdapterProbe::CheckMenuFingerprintStableAcrossLookRefresh();
+    AccountsUiAdapterProbe::CheckCachedUiAnchorsAndHandleCleanup();
     AccountsUiAdapterProbe::CheckSharedMenuTextures();
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
 }

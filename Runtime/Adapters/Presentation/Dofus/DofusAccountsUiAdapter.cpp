@@ -140,6 +140,7 @@ void DofusAccountsUiAdapter::OnSessionClosed(
     if (auto it = session_caches_.find(key); it != session_caches_.end()) {
         FreeGcHandle(b_, it->second.look_gch);
         FreeGcHandle(b_, it->second.char_select_look_gch);
+        FreeGcHandle(b_, it->second.hud_anchor_gch);
         session_caches_.erase(it);
     }
     bool release_drag = false;
@@ -188,9 +189,14 @@ void DofusAccountsUiAdapter::DetachFromActiveDocument() noexcept {
         if (void* tog = b_.gchandle_get_target(widgetmgr_tog_gch_)) RemoveFromParent(b_, tog);
         FreeGcHandle(b_, widgetmgr_tog_gch_);
     }
+    FreeGcHandle(b_, cached_sibling_win_gch_);
+    FreeGcHandle(b_, cached_hud_anchor_gch_);
+    FreeGcHandle(b_, cached_widget_menu_gch_);
     shifted_widget_menu_raw_ = nullptr;
     widget_menu_mr_ = -1.0f;
     widget_menu_settle_ticks_ = 0;
+    widget_menu_recheck_cooldown_ = 0;
+    hud_probe_cooldown_ = 0;
     active_doc_raw_ = nullptr;
     mounted_owner_ = {};
     in_game_ = false;
@@ -205,8 +211,12 @@ void DofusAccountsUiAdapter::Shutdown(std::uint64_t now_ns) noexcept {
         for (auto& [k, cache] : session_caches_) {
             FreeGcHandle(b_, cache.look_gch);
             FreeGcHandle(b_, cache.char_select_look_gch);
+            FreeGcHandle(b_, cache.hud_anchor_gch);
         }
         session_caches_.clear();
+        cache_scan_cursor_ = 0u;
+        last_cache_slot_count_ = 0u;
+        prev_menu_open_for_cache_ = false;
         if (portrait_provider_ != nullptr) {
             portrait_provider_->ClearRuntime();
         }
@@ -216,204 +226,253 @@ void DofusAccountsUiAdapter::Shutdown(std::uint64_t now_ns) noexcept {
     portrait_provider_ = nullptr;
 }
 
+bool DofusAccountsUiAdapter::IsElementAttachedToRoot(void* element, void* root) const noexcept {
+    if (!element || !root || !b_.runtime_invoke || !b_.ve_get_parent || !b_.ve_get_panel) {
+        return false;
+    }
+    void* exc = nullptr;
+    void* parent = b_.runtime_invoke(b_.ve_get_parent, element, nullptr, &exc);
+    if (!parent || exc != nullptr) return false;
+    void* root_panel = b_.runtime_invoke(b_.ve_get_panel, root, nullptr, &exc);
+    if (!root_panel || exc != nullptr) return false;
+    void* elem_panel = b_.runtime_invoke(b_.ve_get_panel, element, nullptr, &exc);
+    return exc == nullptr && elem_panel == root_panel;
+}
+
+void* DofusAccountsUiAdapter::ResolveCachedElement(std::uintptr_t& handle, void* root) const noexcept {
+    if (handle == 0u) return nullptr;
+    void* el = b_.gchandle_get_target ? b_.gchandle_get_target(handle) : nullptr;
+    if (IsElementAttachedToRoot(el, root)) return el;
+    FreeGcHandle(b_, handle);
+    return nullptr;
+}
+
+void DofusAccountsUiAdapter::CacheElementHandle(std::uintptr_t& handle, void* element) const noexcept {
+    if (!element || !b_.gchandle_new) return;
+    if (handle != 0u && b_.gchandle_get_target && b_.gchandle_get_target(handle) == element) return;
+    FreeGcHandle(b_, handle);
+    handle = b_.gchandle_new(element, false);
+}
+
 void* DofusAccountsUiAdapter::FindHudAnchor(void* root) const noexcept {
     if (auto* party = FindElementByName(b_, root, elements_.party_toggle.c_str(), 10)) return party;
     return FindElementByName(b_, root, elements_.chat_toggle.c_str(), 10);
 }
 
-void DofusAccountsUiAdapter::RefreshCharacterCaches(
-    const DofusUiFrameInput& input, void* active_root) noexcept {
-    void* look_cls = b_.entity_look_cls ? b_.entity_look_cls : b_.ep_look_cls;
-    if (!look_cls) return;
-    void* menu_win = menu_win_gch_ ? b_.gchandle_get_target(menu_win_gch_) : nullptr;
+void DofusAccountsUiAdapter::RefreshCharacterCacheSlot(
+    const DofusUiFrameInput& input, std::size_t i,
+    void* active_root, void* look_cls, void* menu_win) noexcept {
+    if (i >= input.slot_count || i >= input.slots.size()) return;
+    const auto& sl = input.slots[i];
+    if (!sl.key.IsValid()) return;
+    auto& cache = session_caches_[sl.key];
 
-    for (std::size_t i = 0; i < input.slot_count && i < input.slots.size(); ++i) {
-        const auto& sl = input.slots[i];
-        if (!sl.key.IsValid()) continue;
-        auto& cache = session_caches_[sl.key];
+    bool is_in_game = false;
+    bool is_char_select = false;
+    void* root = nullptr;
 
-        bool is_in_game = false;
-        bool is_char_select = false;
-        void* root = nullptr;
-
-        if (sl.active) {
-            root = active_root;
-            is_in_game = in_game_;
-        } else if (sl.ui_doc_gchandle != 0u) {
-            void* doc = b_.gchandle_get_target(sl.ui_doc_gchandle);
-            if (IsUnityObjectAlive(b_, doc)) {
-                void* exc = nullptr;
-                root = b_.runtime_invoke(b_.doc_get_root, doc, nullptr, &exc);
-                if (exc != nullptr) root = nullptr;
-                if (root) {
+    if (sl.active) {
+        root = active_root;
+        is_in_game = in_game_;
+    } else if (sl.ui_doc_gchandle != 0u) {
+        void* doc = b_.gchandle_get_target(sl.ui_doc_gchandle);
+        if (IsUnityObjectAlive(b_, doc)) {
+            void* exc = nullptr;
+            root = b_.runtime_invoke(b_.doc_get_root, doc, nullptr, &exc);
+            if (exc != nullptr) root = nullptr;
+            if (root) {
+                if (ResolveCachedElement(cache.hud_anchor_gch, root) != nullptr) {
+                    is_in_game = true;
+                } else {
                     void* cur_widget = widget_win_gch_ ? b_.gchandle_get_target(widget_win_gch_) : nullptr;
-                    is_in_game = (FindHudAnchor(root) != nullptr ||
-                                  FindExistingMagneticSibling(b_, root, cur_widget).sibling_window != nullptr);
+                    if (void* anchor = FindHudAnchor(root)) {
+                        CacheElementHandle(cache.hud_anchor_gch, anchor);
+                        is_in_game = true;
+                    } else if (const auto mag = FindExistingMagneticSibling(b_, root, cur_widget);
+                               mag.sibling_window != nullptr) {
+                        CacheElementHandle(cache.hud_anchor_gch, mag.sibling_window);
+                        is_in_game = true;
+                    }
                 }
             }
         }
-        void* preview = nullptr;
-        if (root && !is_in_game) {
-            preview = FindElementByName(b_, root, elements_.character_preview.c_str(), 24);
-            is_char_select = preview || FindElementByName(b_, root, elements_.character_pedestal.c_str(), 24);
-        }
-        // Map transitions can briefly detach the HUD anchor without leaving the game;
-        // hold the cached in-game visual state across a short grace window unless character
-        // selection is explicitly present so 3D cards do not flicker to placeholders.
-        constexpr std::uint8_t kOutOfGameDebouncePolls = 4u;
-        if (is_in_game) {
-            cache.out_of_game_polls = 0u;
-            cache.in_game = true;
-            cache.on_char_select = false;
-        } else if (is_char_select) {
-            cache.out_of_game_polls = 0u;
-            cache.in_game = false;
-            cache.on_char_select = true;
-        } else if (cache.in_game && cache.out_of_game_polls < kOutOfGameDebouncePolls) {
-            ++cache.out_of_game_polls;
-            continue;
-        } else {
-            cache.in_game = false;
-            cache.on_char_select = false;
-        }
+    }
+    void* preview = nullptr;
+    if (root && !is_in_game) {
+        preview = FindElementByName(b_, root, elements_.character_preview.c_str(), 24);
+        is_char_select = preview || FindElementByName(b_, root, elements_.character_pedestal.c_str(), 24);
+    }
+    // Map transitions can briefly detach the HUD anchor without leaving the game;
+    // hold the cached in-game visual state across a short grace window unless character
+    // selection is explicitly present so 3D cards do not flicker to placeholders.
+    constexpr std::uint8_t kOutOfGameDebouncePolls = 4u;
+    if (is_in_game) {
+        cache.out_of_game_polls = 0u;
+        cache.in_game = true;
+        cache.on_char_select = false;
+    } else if (is_char_select) {
+        cache.out_of_game_polls = 0u;
+        cache.in_game = false;
+        cache.on_char_select = true;
+    } else if (cache.in_game && cache.out_of_game_polls < kOutOfGameDebouncePolls) {
+        ++cache.out_of_game_polls;
+        return;
+    } else {
+        cache.in_game = false;
+        cache.on_char_select = false;
+    }
 
-        const std::uintptr_t reg_ptr = sl.registry != 0u ? sl.registry : (sl.active ? input.active_registry : 0u);
-        std::vector<void*> svcs;
-        if (reg_ptr != 0u) {
-            svcs = CollectRegistryServices(b_, reinterpret_cast<void*>(reg_ptr));
-        }
+    const std::uintptr_t reg_ptr = sl.registry != 0u ? sl.registry : (sl.active ? input.active_registry : 0u);
+    std::vector<void*> svcs;
+    if (reg_ptr != 0u) {
+        svcs = CollectRegistryServices(b_, reinterpret_cast<void*>(reg_ptr));
+    }
 
-        if (!svcs.empty() && b_.player_svc_cls && b_.player_svc_get_nickname) {
-            if (void* ps = ResolveObjectByTypeBfs(b_, b_.player_svc_cls, svcs.data(), svcs.size(), 1)) {
+    if (!svcs.empty() && b_.player_svc_cls && b_.player_svc_get_nickname) {
+        if (void* ps = ResolveObjectByTypeBfs(b_, b_.player_svc_cls, svcs.data(), svcs.size(), 1)) {
+            void* exc = nullptr;
+            if (void* ns = InvokeVirtualMethod(b_, ps, b_.player_svc_get_nickname, nullptr, &exc);
+                ns && exc == nullptr) {
+                const std::string nick = ReadIl2CppStringUtf8(b_, ns);
+                if (!nick.empty()) cache.account_nickname = nick;
+            }
+        }
+    }
+    if (cache.account_nickname.empty() && root && b_.label_get_text) {
+        if (void* hdr = FindElementByName(b_, root, elements_.character_header.c_str(), 12)) {
+            if (void* lbl = FindElementByName(b_, hdr, elements_.character_name.c_str(), 6)) {
                 void* exc = nullptr;
-                if (void* ns = InvokeVirtualMethod(b_, ps, b_.player_svc_get_nickname, nullptr, &exc);
-                    ns && exc == nullptr) {
+                if (void* ns = b_.runtime_invoke(b_.label_get_text, lbl, nullptr, &exc); ns && exc == nullptr) {
                     const std::string nick = ReadIl2CppStringUtf8(b_, ns);
                     if (!nick.empty()) cache.account_nickname = nick;
                 }
             }
         }
-        if (cache.account_nickname.empty() && root && b_.label_get_text) {
-            if (void* hdr = FindElementByName(b_, root, elements_.character_header.c_str(), 12)) {
-                if (void* lbl = FindElementByName(b_, hdr, elements_.character_name.c_str(), 6)) {
-                    void* exc = nullptr;
-                    if (void* ns = b_.runtime_invoke(b_.label_get_text, lbl, nullptr, &exc); ns && exc == nullptr) {
-                        const std::string nick = ReadIl2CppStringUtf8(b_, ns);
-                        if (!nick.empty()) cache.account_nickname = nick;
+    }
+
+    if (!is_in_game) {
+        if (is_char_select && root) {
+            if (void* ed = preview; ed && ed != menu_win) {
+                if (void* cs_look = ResolveObjectByTypeBfs(b_, look_cls, &ed, 1u, 3)) {
+                    void* prev = cache.char_select_look_gch ? b_.gchandle_get_target(cache.char_select_look_gch) : nullptr;
+                    if (prev != cs_look) {
+                        FreeGcHandle(b_, cache.char_select_look_gch);
+                        cache.char_select_look_gch = b_.gchandle_new(cs_look, false);
                     }
                 }
             }
         }
+        FreeGcHandle(b_, cache.look_gch);
+        cache.breed_id = 0;
+        cache.in_fight = false;
+        cache.character_name.clear();
+        return;
+    }
 
-        if (!is_in_game) {
-            if (is_char_select && root) {
-                if (void* ed = preview; ed && ed != menu_win) {
-                    if (void* cs_look = ResolveObjectByTypeBfs(b_, look_cls, &ed, 1u, 3)) {
-                        void* prev = cache.char_select_look_gch ? b_.gchandle_get_target(cache.char_select_look_gch) : nullptr;
-                        if (prev != cs_look) {
-                            FreeGcHandle(b_, cache.char_select_look_gch);
-                            cache.char_select_look_gch = b_.gchandle_new(cs_look, false);
-                        }
-                    }
-                }
-            }
-            FreeGcHandle(b_, cache.look_gch);
-            cache.breed_id = 0;
-            cache.in_fight = false;
-            cache.character_name.clear();
-            continue;
+    bool in_fight = false;
+    if (!svcs.empty() && b_.fight_svc_cls && b_.fight_svc_in_fight_field) {
+        if (void* fs = ResolveObjectByTypeBfs(b_, b_.fight_svc_cls, svcs.data(), svcs.size(), 1)) {
+            std::uint8_t fighting = 0u;
+            b_.field_get_value(fs, b_.fight_svc_in_fight_field, &fighting);
+            in_fight = (fighting != 0u);
         }
+    }
+    cache.in_fight = in_fight;
 
-        bool in_fight = false;
-        if (!svcs.empty() && b_.fight_svc_cls && b_.fight_svc_in_fight_field) {
-            if (void* fs = ResolveObjectByTypeBfs(b_, b_.fight_svc_cls, svcs.data(), svcs.size(), 1)) {
-                std::uint8_t fighting = 0u;
-                b_.field_get_value(fs, b_.fight_svc_in_fight_field, &fighting);
-                in_fight = (fighting != 0u);
-            }
-        }
-        cache.in_fight = in_fight;
+    void* found_look = nullptr;
+    std::int32_t breed_id = cache.breed_id;
+    std::string reg_name;
 
-        void* found_look = nullptr;
-        std::int32_t breed_id = cache.breed_id;
-        std::string reg_name;
-
-        if (!svcs.empty()) {
-            if (b_.played_char_svc_cls) {
-                if (void* pcs = ResolveObjectByTypeBfs(b_, b_.played_char_svc_cls, svcs.data(), svcs.size(), 1)) {
-                    void* exc = nullptr;
-                    if (b_.pcs_get_char_info && b_.char_info_name_field) {
-                        if (void* ci = InvokeVirtualMethod(b_, pcs, b_.pcs_get_char_info, nullptr, &exc);
-                            ci && exc == nullptr) {
-                            void* name_obj = nullptr;
-                            b_.field_get_value(ci, b_.char_info_name_field, &name_obj);
-                            if (name_obj) {
-                                const std::string cn = ReadIl2CppStringUtf8(b_, name_obj);
-                                if (!cn.empty()) reg_name = cn;
-                            }
-                            if (!found_look && b_.char_info_look_field) {
-                                void* lk = nullptr;
-                                b_.field_get_value(ci, b_.char_info_look_field, &lk);
-                                if (lk) found_look = lk;
-                            }
-                            if (breed_id <= 0 && b_.char_info_breed_field) {
-                                std::int32_t bv = 0;
-                                b_.field_get_value(ci, b_.char_info_breed_field, &bv);
-                                if (bv >= 1 && bv <= 24) breed_id = bv;
-                            }
+    if (!svcs.empty()) {
+        if (b_.played_char_svc_cls) {
+            if (void* pcs = ResolveObjectByTypeBfs(b_, b_.played_char_svc_cls, svcs.data(), svcs.size(), 1)) {
+                void* exc = nullptr;
+                if (b_.pcs_get_char_info && b_.char_info_name_field) {
+                    if (void* ci = InvokeVirtualMethod(b_, pcs, b_.pcs_get_char_info, nullptr, &exc);
+                        ci && exc == nullptr) {
+                        void* name_obj = nullptr;
+                        b_.field_get_value(ci, b_.char_info_name_field, &name_obj);
+                        if (name_obj) {
+                            const std::string cn = ReadIl2CppStringUtf8(b_, name_obj);
+                            if (!cn.empty()) reg_name = cn;
                         }
-                    }
-                    if (!found_look && b_.pcs_get_look) {
-                        void* lk = InvokeVirtualMethod(b_, pcs, b_.pcs_get_look, nullptr, &exc);
-                        if (lk && exc == nullptr) found_look = lk;
-                    }
-                    if (breed_id <= 0 && b_.pcs_get_breed) {
-                        void* br = InvokeVirtualMethod(b_, pcs, b_.pcs_get_breed, nullptr, &exc);
-                        if (br && exc == nullptr) {
+                        if (!found_look && b_.char_info_look_field) {
+                            void* lk = nullptr;
+                            b_.field_get_value(ci, b_.char_info_look_field, &lk);
+                            if (lk) found_look = lk;
+                        }
+                        if (breed_id <= 0 && b_.char_info_breed_field) {
                             std::int32_t bv = 0;
-                            if (void* raw = b_.object_unbox(br)) std::memcpy(&bv, raw, sizeof(bv));
+                            b_.field_get_value(ci, b_.char_info_breed_field, &bv);
                             if (bv >= 1 && bv <= 24) breed_id = bv;
                         }
                     }
                 }
-            }
-            if (!found_look && cache.look_gch == 0u) {
-                found_look = ResolveObjectByTypeBfs(b_, look_cls, svcs.data(), svcs.size(), 4);
-                if (!found_look && b_.ep_look_cls && b_.ep_look_cls != look_cls) {
-                    found_look = ResolveObjectByTypeBfs(b_, b_.ep_look_cls, svcs.data(), svcs.size(), 4);
+                if (!found_look && b_.pcs_get_look) {
+                    void* lk = InvokeVirtualMethod(b_, pcs, b_.pcs_get_look, nullptr, &exc);
+                    if (lk && exc == nullptr) found_look = lk;
                 }
-            }
-            if (breed_id <= 0 || reg_name.empty()) {
-                ExtractInGameBreedAndName(b_, svcs, breed_id, reg_name);
-            }
-        }
-
-        if (!found_look && cache.look_gch == 0u && root) {
-            if (void* ep = FindExistingEntityPortrait(b_, root, menu_win, 0)) {
-                found_look = ResolveObjectByTypeBfs(b_, look_cls, &ep, 1u, 3);
-                if (!found_look && b_.ep_look_cls && b_.ep_look_cls != look_cls) {
-                    found_look = ResolveObjectByTypeBfs(b_, b_.ep_look_cls, &ep, 1u, 3);
+                if (breed_id <= 0 && b_.pcs_get_breed) {
+                    void* br = InvokeVirtualMethod(b_, pcs, b_.pcs_get_breed, nullptr, &exc);
+                    if (br && exc == nullptr) {
+                        std::int32_t bv = 0;
+                        if (void* raw = b_.object_unbox(br)) std::memcpy(&bv, raw, sizeof(bv));
+                        if (bv >= 1 && bv <= 24) breed_id = bv;
+                    }
                 }
             }
         }
-        if (!found_look && cache.look_gch == 0u && cache.char_select_look_gch != 0u) {
-            found_look = b_.gchandle_get_target(cache.char_select_look_gch);
-        }
-
-        void* active_look_for_breed = found_look ? found_look : (cache.look_gch ? b_.gchandle_get_target(cache.look_gch) : nullptr);
-        if (breed_id <= 0 && active_look_for_breed) {
-            breed_id = TryResolveBreedFromEntityLook(b_, active_look_for_breed);
-        }
-        if (breed_id > 0) cache.breed_id = breed_id;
-        if (!reg_name.empty()) cache.character_name = reg_name;
-
-        if (found_look) {
-            void* prev_look = cache.look_gch ? b_.gchandle_get_target(cache.look_gch) : nullptr;
-            if (prev_look != found_look) {
-                FreeGcHandle(b_, cache.look_gch);
-                cache.look_gch = b_.gchandle_new(found_look, false);
+        if (!found_look && cache.look_gch == 0u) {
+            found_look = ResolveObjectByTypeBfs(b_, look_cls, svcs.data(), svcs.size(), 4);
+            if (!found_look && b_.ep_look_cls && b_.ep_look_cls != look_cls) {
+                found_look = ResolveObjectByTypeBfs(b_, b_.ep_look_cls, svcs.data(), svcs.size(), 4);
             }
         }
+        if (breed_id <= 0 || reg_name.empty()) {
+            ExtractInGameBreedAndName(b_, svcs, breed_id, reg_name);
+        }
+    }
+
+    if (!found_look && cache.look_gch == 0u && root) {
+        if (void* ep = FindExistingEntityPortrait(b_, root, menu_win, 0)) {
+            found_look = ResolveObjectByTypeBfs(b_, look_cls, &ep, 1u, 3);
+            if (!found_look && b_.ep_look_cls && b_.ep_look_cls != look_cls) {
+                found_look = ResolveObjectByTypeBfs(b_, b_.ep_look_cls, &ep, 1u, 3);
+            }
+        }
+    }
+    if (!found_look && cache.look_gch == 0u && cache.char_select_look_gch != 0u) {
+        found_look = b_.gchandle_get_target(cache.char_select_look_gch);
+    }
+
+    void* active_look_for_breed = found_look ? found_look : (cache.look_gch ? b_.gchandle_get_target(cache.look_gch) : nullptr);
+    if (breed_id <= 0 && active_look_for_breed) {
+        breed_id = TryResolveBreedFromEntityLook(b_, active_look_for_breed);
+    }
+    if (breed_id > 0) cache.breed_id = breed_id;
+    if (!reg_name.empty()) cache.character_name = reg_name;
+
+    if (found_look) {
+        void* prev_look = cache.look_gch ? b_.gchandle_get_target(cache.look_gch) : nullptr;
+        if (prev_look != found_look) {
+            FreeGcHandle(b_, cache.look_gch);
+            cache.look_gch = b_.gchandle_new(found_look, false);
+        }
+    }
+}
+
+void DofusAccountsUiAdapter::RefreshCharacterCaches(
+    const DofusUiFrameInput& input, void* active_root, std::size_t single_slot_or_all) noexcept {
+    void* look_cls = b_.entity_look_cls ? b_.entity_look_cls : b_.ep_look_cls;
+    if (!look_cls) return;
+    void* menu_win = menu_win_gch_ ? b_.gchandle_get_target(menu_win_gch_) : nullptr;
+    const std::size_t limit = std::min(input.slot_count, input.slots.size());
+    if (single_slot_or_all < limit) {
+        RefreshCharacterCacheSlot(input, single_slot_or_all, active_root, look_cls, menu_win);
+        return;
+    }
+    for (std::size_t i = 0; i < limit; ++i) {
+        RefreshCharacterCacheSlot(input, i, active_root, look_cls, menu_win);
     }
 }
 
@@ -539,14 +598,64 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
     }
 #endif
 
+    if (input.width_px != last_layout_w_ || input.height_px != last_layout_h_) {
+        last_layout_w_ = input.width_px;
+        last_layout_h_ = input.height_px;
+        widget_menu_recheck_cooldown_ = 0;
+    }
+
     void* cur_widget = widget_win_gch_ ? b_.gchandle_get_target(widget_win_gch_) : nullptr;
-    const auto sibling = FindExistingMagneticSibling(b_, root, cur_widget);
-    void* widget_mgr_el = sibling.sibling_window ? nullptr : FindHudAnchor(root);
+    MagneticSiblingInfo sibling{};
+    if (void* cached_win = ResolveCachedElement(cached_sibling_win_gch_, root)) {
+        if (cached_win == cur_widget) {
+            FreeGcHandle(b_, cached_sibling_win_gch_);
+        } else {
+            void* exc_p = nullptr;
+            void* par = b_.runtime_invoke(b_.ve_get_parent, cached_win, nullptr, &exc_p);
+            if (par && exc_p == nullptr) {
+                sibling = {par, cached_win};
+            } else {
+                FreeGcHandle(b_, cached_sibling_win_gch_);
+            }
+        }
+    }
+    void* widget_mgr_el = sibling.sibling_window ? nullptr : ResolveCachedElement(cached_hud_anchor_gch_, root);
+    const bool need_magnetic_upgrade =
+        widget_win_gch_ != 0u && !magnetic_initialized_ && sibling.sibling_window == nullptr;
+    if ((!sibling.sibling_window && !widget_mgr_el) || need_magnetic_upgrade) {
+        if (--hud_probe_cooldown_ <= 0) {
+            hud_probe_cooldown_ = need_magnetic_upgrade ? 15 : 6;
+            sibling = FindExistingMagneticSibling(b_, root, cur_widget);
+            if (sibling.sibling_window) {
+                CacheElementHandle(cached_sibling_win_gch_, sibling.sibling_window);
+                FreeGcHandle(b_, cached_hud_anchor_gch_);
+                widget_mgr_el = nullptr;
+            } else if (!widget_mgr_el) {
+                widget_mgr_el = FindHudAnchor(root);
+                if (widget_mgr_el) {
+                    CacheElementHandle(cached_hud_anchor_gch_, widget_mgr_el);
+                }
+            }
+        }
+    } else {
+        hud_probe_cooldown_ = 0;
+    }
     const bool now_in_game = (widget_mgr_el != nullptr || sibling.sibling_window != nullptr);
     in_game_ = now_in_game;
-    if (--look_scan_cooldown_ <= 0) {
-        look_scan_cooldown_ = 20;
+    const bool full_cache_refresh =
+        input.slot_count != last_cache_slot_count_ ||
+        (input.menu_open && !prev_menu_open_for_cache_);
+    last_cache_slot_count_ = input.slot_count;
+    prev_menu_open_for_cache_ = input.menu_open;
+    if (full_cache_refresh) {
+        look_scan_cooldown_ = 4;
         RefreshCharacterCaches(input, root);
+    } else if (input.slot_count > 0u && --look_scan_cooldown_ <= 0) {
+        // Refresh one slot every 4 frames round-robin so 8 accounts never cause a multi-slot spike.
+        look_scan_cooldown_ = 4;
+        const std::size_t idx = cache_scan_cursor_ % input.slot_count;
+        cache_scan_cursor_ = (idx + 1u) % input.slot_count;
+        RefreshCharacterCaches(input, root, idx);
     }
 
     std::size_t visible_count = 0u;
@@ -598,14 +707,19 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
         FreeGcHandle(b_, widgetmgr_tog_gch_);
     }
 
-    void* ui_root = now_in_game
-        ? FindDofusUiRoot(b_, root, sibling.sibling_window ? sibling.sibling_window : widget_mgr_el)
-        : root;
+    void* cached_ui_root = nullptr;
+    auto resolve_ui_root = [&]() noexcept -> void* {
+        if (cached_ui_root != nullptr) return cached_ui_root;
+        cached_ui_root = now_in_game
+            ? FindDofusUiRoot(b_, root, sibling.sibling_window ? sibling.sibling_window : widget_mgr_el)
+            : root;
+        return cached_ui_root;
+    };
 
     if (now_in_game && input.widget_visible) {
         if (widget_win_gch_ == 0u || (!magnetic_initialized_ && sibling.sibling_window != nullptr)) {
             DetachWidget();
-            MountInGameQuickWidget(root, ui_root, sibling, comp, reg, bus, input);
+            MountInGameQuickWidget(root, resolve_ui_root(), sibling, comp, reg, bus, input);
         }
         const std::uint64_t wfp = ComputeWidgetFingerprint(input);
         if (!has_widget_fp_ || wfp != last_widget_fp_) {
@@ -613,7 +727,7 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
             has_widget_fp_ = true;
             RebuildWidgetTabs(input, reg);
             if (input.popover_open && popover_mounted_) {
-                OpenOrRebuildPopover(root, ui_root, input);
+                OpenOrRebuildPopover(root, resolve_ui_root(), input);
             }
         }
     } else if (widget_win_gch_ != 0u) {
@@ -623,7 +737,7 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
     if (input.menu_open) {
         const std::uint64_t mfp = ComputeMenuFingerprint();
         if (menu_win_gch_ == 0u || !has_menu_fp_ || mfp != last_menu_fp_) {
-            OpenOrRebuildMenuWindow(root, ui_root, input);
+            OpenOrRebuildMenuWindow(root, resolve_ui_root(), input);
             last_menu_fp_ = mfp;
             has_menu_fp_ = true;
         }
@@ -634,7 +748,7 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
 
     if (input.popover_open && widget_win_gch_ != 0u) {
         if (!popover_mounted_) {
-            OpenOrRebuildPopover(root, ui_root, input);
+            OpenOrRebuildPopover(root, resolve_ui_root(), input);
         }
     } else if (popover_mounted_) {
         ClosePopover();
@@ -667,7 +781,7 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
         if (void* p = b_.gchandle_get_target(popover_gch_)) {
             if (widget_win_gch_ != 0u) {
                 if (void* w = b_.gchandle_get_target(widget_win_gch_)) {
-                    PositionPopoverBesideWidget(p, w, ui_root, rb);
+                    PositionPopoverBesideWidget(p, w, resolve_ui_root(), rb);
                 }
             }
             pr = ReadWorldBound(b_, p);

@@ -198,7 +198,15 @@ void SingleWindowLiveHost::InitializeOnMainThread() {
     bool run_in_background_ok = false;
     if (IsNeutral() && proj_res.ok) {
         run_in_background_ok = projection_backend_->EnableRunInBackground();
+        projection_backend_->SetSkipRendererHidingForIsolatedViews(true);
     }
+#ifdef _WIN32
+    {
+        char vbuf[8]{};
+        const DWORD vn = GetEnvironmentVariableA("SINGLE_WINDOW_VERBOSE_SWITCH_LOGS", vbuf, sizeof(vbuf));
+        verbose_switch_logs_ = (vn == 1u && vbuf[0] == '1');
+    }
+#endif
     LogLine(std::string("projection=resolve ok=") + (proj_res.ok ? "1" : "0") +
             " backend=" + adapters::presentation::unity::SceneIsolationBackendKindName(proj_res.scene_isolation_backend) +
             " isolated=" + (proj_res.can_create_isolated_scene ? "1" : "0") +
@@ -943,6 +951,9 @@ void SingleWindowLiveHost::CompleteShutdownAfterClientQuit() {
             " layers_ns=" + std::to_string(perf_.presentation_layers_ns) +
             " hidden_roots_ns=" + std::to_string(perf_.presentation_hidden_roots_ns) +
             " camera_check_ns=" + std::to_string(perf_.presentation_camera_check_ns) +
+            " switches=" + std::to_string(perf_.switches_total) +
+            " switch_wall_ns=" + std::to_string(perf_.switch_wall_ns) +
+            " max_switch_ns=" + std::to_string(perf_.max_switch_ns) +
             " spikes_total=" + std::to_string(perf_.spikes_total) +
             " spikes_logged=" + std::to_string(perf_.spikes_logged) +
             " max_spike_ns=" + std::to_string(perf_.max_spike_ns));

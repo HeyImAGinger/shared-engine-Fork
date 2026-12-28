@@ -105,6 +105,7 @@ private:
         std::string account_nickname{};
         std::uintptr_t look_gch = 0u;
         std::uintptr_t char_select_look_gch = 0u;
+        std::uintptr_t hud_anchor_gch = 0u;
         std::int32_t breed_id = 0;
         std::uint8_t out_of_game_polls = 0u;
         bool in_game = false;
@@ -168,8 +169,16 @@ private:
     long long HandleWindowMessage(void* hwnd, unsigned int msg,
                                   unsigned long long wp, long long lp) noexcept;
 
+    bool IsElementAttachedToRoot(void* element, void* root) const noexcept;
+    void* ResolveCachedElement(std::uintptr_t& handle, void* root) const noexcept;
+    void CacheElementHandle(std::uintptr_t& handle, void* element) const noexcept;
     void* FindHudAnchor(void* root) const noexcept;
-    void RefreshCharacterCaches(const DofusUiFrameInput& input, void* active_root) noexcept;
+    void RefreshCharacterCacheSlot(
+        const DofusUiFrameInput& input, std::size_t slot_index,
+        void* active_root, void* look_cls, void* menu_win) noexcept;
+    void RefreshCharacterCaches(
+        const DofusUiFrameInput& input, void* active_root,
+        std::size_t single_slot_or_all = static_cast<std::size_t>(-1)) noexcept;
     void* FindShowcaseTexture(std::uint64_t content_id) const noexcept;
     void ReleaseMenuTextureLeases(std::uint64_t now_ns) noexcept;
     void* ResolveSharedTexture(std::uint64_t content_id, core::sessions::SessionKey consumer, std::uint64_t now_ns) noexcept;
@@ -217,9 +226,16 @@ private:
 
     // WidgetManager toggle
     std::uintptr_t widgetmgr_tog_gch_ = 0u;
+    std::uintptr_t cached_sibling_win_gch_ = 0u;
+    std::uintptr_t cached_hud_anchor_gch_ = 0u;
+    std::uintptr_t cached_widget_menu_gch_ = 0u;
     void* shifted_widget_menu_raw_ = nullptr;
     float widget_menu_mr_ = -1.0f;
     int widget_menu_settle_ticks_ = 0;
+    int widget_menu_recheck_cooldown_ = 0;
+    int hud_probe_cooldown_ = 0;
+    std::int32_t last_layout_w_ = 0;
+    std::int32_t last_layout_h_ = 0;
 
     // Movable quick widget and popover
     bool magnetic_initialized_ = false;
@@ -268,6 +284,9 @@ private:
     std::unordered_map<core::sessions::SessionKey, SessionVisualCache, core::sessions::SessionKeyHash>
         session_caches_{};
     int look_scan_cooldown_ = 0;
+    std::size_t cache_scan_cursor_ = 0u;
+    std::size_t last_cache_slot_count_ = 0u;
+    bool prev_menu_open_for_cache_ = false;
 
     // Reusable frame buffers and structural fingerprints.
     std::vector<RenderedAccount> rendered_accounts_{};

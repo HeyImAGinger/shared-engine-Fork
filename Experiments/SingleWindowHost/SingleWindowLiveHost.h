@@ -599,6 +599,9 @@ private:
         std::uint64_t presentation_layers_ns = 0u;
         std::uint64_t presentation_hidden_roots_ns = 0u;
         std::uint64_t presentation_camera_check_ns = 0u;
+        std::uint64_t switches_total = 0u;
+        std::uint64_t switch_wall_ns = 0u;
+        std::uint64_t max_switch_ns = 0u;
 
         std::uint64_t prev_frame_token = 0u;
         std::uint64_t prev_frame_ts_ns = 0u;
@@ -677,6 +680,7 @@ private:
         HostPerfTelemetry::HeapWindow heap{};
     } memory_profile_{};
     bool stall_sampler_enabled_ = false;
+    bool verbose_switch_logs_ = false;
     MainThreadStallSampler stall_sampler_{};
     std::atomic<bool> active_{false};
     std::atomic<bool> shutdown_begun_{false};
