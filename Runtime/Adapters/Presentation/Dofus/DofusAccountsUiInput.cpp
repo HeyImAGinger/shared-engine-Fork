@@ -75,9 +75,10 @@ void DofusAccountsUiAdapter::EnsureWindowSubclassed() noexcept {
     orig_wndproc_ = reinterpret_cast<void*>(
         SetWindowLongPtrW(wnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&DofusUiWndProcThunk)));
     if (orig_wndproc_) {
+        const bool os_focused = GetForegroundWindow() == wnd && IsIconic(wnd) == 0;
         std::lock_guard<std::mutex> lock(input_mutex_);
-        window_focus_.focused = GetForegroundWindow() == wnd;
-        window_focus_.lost_since_poll |= !window_focus_.focused;
+        window_focus_.focused = os_focused;
+        window_focus_.lost_since_poll |= !os_focused;
     }
 #endif
 }
@@ -106,7 +107,24 @@ bool DofusAccountsUiAdapter::CancelPressLocked() noexcept {
 }
 
 DofusAccountsUiAdapter::WindowFocus DofusAccountsUiAdapter::TakeWindowFocus() noexcept {
+#ifdef _WIN32
+    HWND wnd = reinterpret_cast<HWND>(hwnd_);
+    const bool has_live_window = wnd != nullptr && IsWindow(wnd) != 0;
+    const bool os_fg = has_live_window && GetForegroundWindow() == wnd && IsIconic(wnd) == 0;
+#endif
     std::lock_guard<std::mutex> lock(input_mutex_);
+#ifdef _WIN32
+    // Reconcile against live Win32 foreground state so a missed WM_SETFOCUS/WM_KILLFOCUS
+    // (e.g. startup activation behind launcher or child-window focus) can never wedge UI input.
+    if (has_live_window && window_focus_.focused != os_fg) {
+        window_focus_.focused = os_fg;
+        if (!os_fg) {
+            window_focus_.lost_since_poll = true;
+            consumed_mouse_buttons_ = 0u;
+            ime_composing_ = false;
+        }
+    }
+#endif
     const auto sample = window_focus_;
     window_focus_.lost_since_poll = false;
     return sample;
@@ -270,18 +288,32 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
         std::lock_guard<std::mutex> lock(input_mutex_);
         mounted_layout_.valid = false;
     }
-    if (msg == WM_KILLFOCUS || msg == WM_SETFOCUS) {
-        {
-            std::lock_guard<std::mutex> lock(input_mutex_);
-            window_focus_.focused = msg == WM_SETFOCUS;
-            // A loss and recovery can both occur before the next Unity frame.
-            if (!window_focus_.focused) {
-                window_focus_.lost_since_poll = true;
-                consumed_mouse_buttons_ = 0u;
-                ime_composing_ = false;
+    if (msg == WM_KILLFOCUS || msg == WM_SETFOCUS || msg == WM_ACTIVATE) {
+        bool should_revoke = false;
+        bool ignore_internal_killfocus = false;
+        if (msg == WM_KILLFOCUS && hwnd != nullptr && wp != 0u) {
+            HWND next_focus = reinterpret_cast<HWND>(wp);
+            if (next_focus == hwnd || GetAncestor(next_focus, GA_ROOT) == hwnd) {
+                // Keyboard focus moved to a child/IME window inside the same Unity top-level window.
+                ignore_internal_killfocus = true;
             }
         }
-        if (msg == WM_KILLFOCUS) RevokeTransientInput();
+        if (!ignore_internal_killfocus) {
+            const bool gained =
+                msg == WM_SETFOCUS || (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE);
+            {
+                std::lock_guard<std::mutex> lock(input_mutex_);
+                window_focus_.focused = gained;
+                // A loss and recovery can both occur before the next Unity frame.
+                if (!gained) {
+                    window_focus_.lost_since_poll = true;
+                    consumed_mouse_buttons_ = 0u;
+                    ime_composing_ = false;
+                    should_revoke = true;
+                }
+            }
+            if (should_revoke) RevokeTransientInput();
+        }
     }
     if (msg == WM_IME_STARTCOMPOSITION || msg == WM_IME_ENDCOMPOSITION) {
         std::lock_guard<std::mutex> lock(input_mutex_);

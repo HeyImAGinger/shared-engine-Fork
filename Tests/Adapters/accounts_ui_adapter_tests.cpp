@@ -377,6 +377,29 @@ struct AccountsUiAdapterProbe {
         CHECK(adapter.HandleWindowMessage(desktop, WM_LBUTTONDOWN, MK_LBUTTON, btn_pos) == 42);
         CHECK(adapter.HandleWindowMessage(desktop, WM_LBUTTONUP, 0, btn_pos) == 42);
         CHECK(!adapter.queued_events_.toggle_menu);
+
+        // Regression: WM_ACTIVATE(WA_CLICKACTIVE) without WM_SETFOCUS restores OS focus
+        // and allows clicking the GameMenuButton immediately.
+        seed_layout();
+        adapter.input_ready_ = true;
+        CHECK(adapter.HandleWindowMessage(desktop, WM_ACTIVATE, WA_INACTIVE, 0) == 42);
+        CHECK(!adapter.input_ready_);
+        const auto after_inact = adapter.TakeWindowFocus();
+        CHECK(!after_inact.focused && after_inact.lost_since_poll);
+        CHECK(adapter.HandleWindowMessage(desktop, WM_ACTIVATE, WA_CLICKACTIVE, 0) == 42);
+        CHECK(adapter.HandleWindowMessage(desktop, WM_LBUTTONDOWN, MK_LBUTTON, btn_pos) == 42);
+        CHECK(adapter.HandleWindowMessage(desktop, WM_LBUTTONUP, 0, btn_pos) == 42);
+        CHECK(adapter.queued_events_.toggle_menu);
+        adapter.queued_events_ = {};
+
+        // Regression: WM_KILLFOCUS transferring focus within the same top-level window
+        // must not wedge OS focus to unfocused or revoke input.
+        adapter.input_ready_ = true;
+        CHECK(adapter.HandleWindowMessage(
+                  desktop, WM_KILLFOCUS, reinterpret_cast<unsigned long long>(desktop), 0) == 42);
+        CHECK(adapter.input_ready_);
+        const auto after_internal = adapter.TakeWindowFocus();
+        CHECK(after_internal.focused && !after_internal.lost_since_poll);
     }
 #endif
 
