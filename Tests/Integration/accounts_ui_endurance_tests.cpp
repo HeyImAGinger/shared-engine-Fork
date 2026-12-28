@@ -328,6 +328,22 @@ void RunTwentyCycleAccountsUiAndSharedAssetsEndurance() {
         REQUIRE(ui.HandleKeyDown(prev_chord).outcome == ShortcutKeyOutcome::StepPrevious);
         REQUIRE(ui.PollRequestedSession() == open_a.key);
 
+        const ShortcutChord mouse4{0x05u};
+        const ShortcutChord mouse5{0x06u, true};
+        const ShortcutChord mouse3{0x04u, false, false, true};
+        ui.Shortcuts().BeginCapturePrevious();
+        REQUIRE(ui.HandleKeyDown(mouse4).outcome == ShortcutKeyOutcome::CaptureAssigned);
+        ui.Shortcuts().BeginCaptureNext();
+        REQUIRE(ui.HandleKeyDown(mouse5).outcome == ShortcutKeyOutcome::CaptureAssigned);
+        REQUIRE(ui.Shortcuts().BeginCapture(open_a.key));
+        REQUIRE(ui.HandleKeyDown(mouse3).outcome == ShortcutKeyOutcome::CaptureAssigned);
+        REQUIRE(ui.HandleKeyDown(mouse4).outcome == ShortcutKeyOutcome::StepPrevious);
+        REQUIRE(ui.PollRequestedSession() == open_a.key);
+        REQUIRE(ui.HandleKeyDown(mouse5).outcome == ShortcutKeyOutcome::StepNext);
+        REQUIRE(ui.PollRequestedSession() == open_a.key);
+        REQUIRE(ui.HandleKeyDown(mouse3).outcome == ShortcutKeyOutcome::SelectTriggered);
+        REQUIRE(ui.PollRequestedSession() == open_a.key);
+
         // Queue delayed select & close targeting open_a.key, then retire A and open A2.
         ui.RequestCloseSession(open_a.key);
         ui.RequestSelectSession(open_a.key);

@@ -8,6 +8,10 @@ namespace single_window::adapters::presentation::dofus {
 
 namespace {
 
+constexpr char kShortcutHint[] =
+    "Cliquez puis appuyez sur une touche, la molette ou un bouton lat\xC3\xA9ral. "
+    "Double-cliquez pour r\xC3\xA9initialiser.";
+
 void* BuildOutOfGamePlaceholder(const DofusUiBindings& b, float w_px, float h_px) noexcept {
     void* box = MakeVe(b);
     if (!box) return nullptr;
@@ -192,12 +196,11 @@ void DofusAccountsUiAdapter::OpenOrRebuildMenuWindow(
                 AddChild(b_, nav_grp, lbl);
             }
             const std::string txt = is_cap
-                ? "Touche..."
-                : (sc.IsSet() ? FormatShortcutText(sc) : "+ Touche");
+                ? "En attente..."
+                : (sc.IsSet() ? FormatShortcutText(sc) : "+ Assigner");
             if (void* sp = MakeVe(b_)) {
                 SetPickingMode(b_, sp, 0);
-                AttachNativeTooltip(b_, reg, sp,
-                                    "Cliquer pour d\xC3\xA9" "finir \xC2\xB7 Double-cliquer pour r\xC3\xA9initialiser");
+                AttachNativeTooltip(b_, reg, sp, kShortcutHint);
                 if (void* sps = GetStyle(b_, sp)) {
                     SetSt(b_, sps, b_.st_bg_color, is_cap ? Rgba(224, 177, 82, 0.28f) : Rgba(22, 24, 29, 0.92f));
                     SetBorder(b_, sps, 1.0f, is_cap ? Rgba(242, 200, 108, 1.0f) :
@@ -358,14 +361,13 @@ void DofusAccountsUiAdapter::OpenOrRebuildMenuWindow(
         const bool is_cap = input.capturing_shortcut_key.IsValid() &&
                             input.capturing_shortcut_key == acc.key;
         const std::string sc_txt = is_cap
-            ? "Touche..."
+            ? "En attente..."
             : (acc.shortcut.IsSet() ? FormatShortcutText(acc.shortcut)
-                                    : (compact_grid ? "+ Touche" : "+ Raccourci"));
+                                    : (compact_grid ? "+ Assigner" : "+ Raccourci"));
 
         void* sc_pill = MakeVe(b_);
         SetPickingMode(b_, sc_pill, 0);
-        AttachNativeTooltip(b_, reg, sc_pill,
-                            "Cliquer pour d\xC3\xA9" "finir \xC2\xB7 Double-cliquer pour r\xC3\xA9initialiser");
+        AttachNativeTooltip(b_, reg, sc_pill, kShortcutHint);
         if (void* sps = GetStyle(b_, sc_pill)) {
             SetSt(b_, sps, b_.st_bg_color, is_cap ? Rgba(224, 177, 82, 0.28f) : Rgba(22, 24, 29, 0.92f));
             SetBorder(b_, sps, 1.0f, is_cap ? Rgba(242, 200, 108, 1.0f) :
@@ -708,9 +710,9 @@ void DofusAccountsUiAdapter::UpdateMenuCardsInPlace(
         if (ref.sc_rendered_cap != is_cap || ref.sc_rendered_set != is_set ||
             (is_set && ref.sc_rendered_text != FormatShortcutText(live_acc->shortcut))) {
             const std::string want_txt = is_cap
-                ? "Touche..."
+                ? "En attente..."
                 : (is_set ? FormatShortcutText(live_acc->shortcut)
-                          : (ref.compact_grid ? "+ Touche" : "+ Raccourci"));
+                          : (ref.compact_grid ? "+ Assigner" : "+ Raccourci"));
             ref.sc_rendered_cap = is_cap;
             ref.sc_rendered_set = is_set;
             ref.sc_rendered_text = want_txt;
@@ -799,8 +801,8 @@ void DofusAccountsUiAdapter::UpdateMenuCardsInPlace(
             return;
         }
         const std::string want_txt = is_cap
-            ? "Touche..."
-            : (is_set ? FormatShortcutText(sc) : "+ Touche");
+            ? "En attente..."
+            : (is_set ? FormatShortcutText(sc) : "+ Assigner");
         cur_cap = is_cap;
         cur_set = is_set;
         cur_txt = want_txt;

@@ -25,6 +25,10 @@ bool RectContains(const UnityRect& r, float x, float y) noexcept {
 }
 
 #ifdef _WIN32
+bool SameChord(const UiShortcutBindingView& a, const UiShortcutBindingView& b) noexcept {
+    return a.key_code == b.key_code && a.ctrl == b.ctrl && a.alt == b.alt && a.shift == b.shift;
+}
+
 HWND FindProcessUnityWindow() noexcept {
     HWND wnd = nullptr;
     const DWORD pid = GetCurrentProcessId();
@@ -135,6 +139,11 @@ void DofusAccountsUiAdapter::RevokeTransientInput() noexcept {
         middle_down_key_ = {};
         input_ready_ = false;
         queued_events_ = {};
+#ifdef _WIN32
+        queued_mouse_owner_ = {};
+        mouse_capture_owner_ = {};
+        mouse_shortcut_count_ = 0u;
+#endif
         hits_.clear();
         root_rect_ = {};
         widget_rect_ = {};
@@ -162,6 +171,95 @@ bool DofusAccountsUiAdapter::HandleMiddleButtonLocked(bool pressed, core::sessio
     return true;
 }
 
+#ifdef _WIN32
+void DofusAccountsUiAdapter::PublishMouseShortcutsLocked(const DofusUiFrameInput& input) noexcept {
+    mouse_shortcut_count_ = 0u;
+    mouse_capture_owner_ = input.capturing_shortcut_key;
+    auto add = [this](const UiShortcutBindingView& sc, core::sessions::SessionKey owner) {
+        if (sc.key_code == VK_MBUTTON || sc.key_code == VK_XBUTTON1 || sc.key_code == VK_XBUTTON2) {
+            mouse_shortcuts_[mouse_shortcut_count_++] = {sc, owner};
+        }
+    };
+    add(input.prev_shortcut, {});
+    add(input.next_shortcut, {});
+    for (std::size_t i = 0; i < input.slot_count && i < input.slots.size(); ++i) {
+        if (input.slots[i].key.IsValid()) add(input.slots[i].shortcut, input.slots[i].key);
+    }
+}
+
+void DofusAccountsUiAdapter::RetireMouseShortcutsLocked(core::sessions::SessionKey key) noexcept {
+    for (std::size_t i = 0; i < mouse_shortcut_count_; ++i) {
+        if (mouse_shortcuts_[i].owner == key) mouse_shortcuts_[i] = {};
+    }
+    if (mouse_capture_owner_ == key) {
+        mouse_capture_owner_ = {};
+        capturing_shortcut_mirror_ = false;
+    }
+    if (queued_mouse_owner_ == key) {
+        queued_mouse_owner_ = {};
+        queued_events_.has_key_down = false;
+    }
+}
+
+void DofusAccountsUiAdapter::ValidateMouseShortcutLocked(const DofusUiFrameInput& input) noexcept {
+    // Bindings follow visual order. A queued press must never follow a reassigned
+    // slot to another account, even if the same session ID was reopened.
+    const auto owner = std::exchange(queued_mouse_owner_, core::sessions::SessionKey{});
+    if (!owner.IsValid() || !queued_events_.has_key_down) return;
+    for (std::size_t i = 0; i < input.slot_count && i < input.slots.size(); ++i) {
+        if (input.slots[i].key != owner) continue;
+        if (queued_mouse_capture_) {
+            if (input.capturing_shortcut_key == owner || queued_events_.shortcut_pill_click_key == owner) return;
+        } else if (SameChord(input.slots[i].shortcut, queued_events_.key_down)) {
+            return;
+        }
+    }
+    queued_events_.has_key_down = false;
+}
+
+bool DofusAccountsUiAdapter::IsMouseCaptureRequestedLocked() const noexcept {
+    // The host processes a shortcut pill click before the chord in the same frame.
+    if (queued_events_.shortcut_pill_click_key.IsValid()) return !queued_events_.shortcut_pill_double_click;
+    if (queued_events_.prev_shortcut_pill_clicked) return !queued_events_.prev_shortcut_pill_double_click;
+    if (queued_events_.next_shortcut_pill_clicked) return !queued_events_.next_shortcut_pill_double_click;
+    return capturing_shortcut_mirror_;
+}
+
+bool DofusAccountsUiAdapter::HandleMouseShortcutLocked(
+    std::uint32_t button, bool pressed, unsigned int flags) noexcept {
+    if (button < VK_MBUTTON || button > VK_XBUTTON2) return false;
+    const auto index = button - VK_MBUTTON;
+    const auto bit = static_cast<std::uint8_t>(1u << index);
+    // A tab switch may replace the document or end capture before the matching release.
+    const bool consumed = (consumed_mouse_buttons_ & bit) != 0u;
+    consumed_mouse_buttons_ &= static_cast<std::uint8_t>(~bit);
+    if (!pressed) return consumed;
+    if (!input_ready_ || !window_focus_.focused || window_focus_.lost_since_poll ||
+        ime_composing_ || card_drag_active_ || modal_covering_menu_) return false;
+    const UiShortcutBindingView chord{button, (flags & MK_CONTROL) != 0,
+        (GetKeyState(VK_MENU) & 0x8000) != 0, (flags & MK_SHIFT) != 0};
+    const bool capturing = IsMouseCaptureRequestedLocked();
+    core::sessions::SessionKey owner{};
+    if (capturing) {
+        if (queued_events_.shortcut_pill_click_key.IsValid()) owner = queued_events_.shortcut_pill_click_key;
+        else if (!queued_events_.prev_shortcut_pill_clicked && !queued_events_.next_shortcut_pill_clicked)
+            owner = mouse_capture_owner_;
+    } else {
+        if (text_input_active_mirror_) return false;
+        std::size_t i = 0;
+        while (i < mouse_shortcut_count_ && !SameChord(mouse_shortcuts_[i].chord, chord)) ++i;
+        if (i == mouse_shortcut_count_) return false;
+        owner = mouse_shortcuts_[i].owner;
+    }
+    queued_mouse_owner_ = owner;
+    queued_mouse_capture_ = capturing;
+    queued_events_.key_down = chord;
+    queued_events_.has_key_down = true;
+    consumed_mouse_buttons_ |= bit;
+    return true;
+}
+#endif
+
 long long DofusAccountsUiAdapter::HandleWindowMessage(
     void* hwnd_raw, unsigned int msg, unsigned long long wp, long long lp) noexcept {
 #ifdef _WIN32
@@ -179,6 +277,7 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
             // A loss and recovery can both occur before the next Unity frame.
             if (!window_focus_.focused) {
                 window_focus_.lost_since_poll = true;
+                consumed_mouse_buttons_ = 0u;
                 ime_composing_ = false;
             }
         }
@@ -207,6 +306,7 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
             if (input_ready_ && !ime_composing_ &&
                 (capturing || (!text_active && (vk != VK_ESCAPE || close_ui)))) {
                 queued_events_.has_key_down = true;
+                queued_mouse_owner_ = {};
                 queued_events_.key_down.key_code = vk;
                 queued_events_.key_down.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 queued_events_.key_down.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -215,6 +315,15 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
                     return 0;
                 }
             }
+        }
+    }
+
+    if (msg == WM_XBUTTONDOWN || msg == WM_XBUTTONDBLCLK || msg == WM_XBUTTONUP) {
+        const auto side = HIWORD(wp);
+        if (side == XBUTTON1 || side == XBUTTON2) {
+            std::lock_guard<std::mutex> lock(input_mutex_);
+            if (HandleMouseShortcutLocked(side == XBUTTON1 ? VK_XBUTTON1 : VK_XBUTTON2,
+                                          msg != WM_XBUTTONUP, LOWORD(wp))) return TRUE;
         }
     }
 
@@ -242,6 +351,7 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
     if (msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE) {
         std::lock_guard<std::mutex> lock(input_mutex_);
         middle_down_key_ = {};
+        if (msg == WM_CANCELMODE) consumed_mouse_buttons_ = 0u;
         if (card_drag_active_ || msg == WM_CANCELMODE) CancelPressLocked();
     }
 
@@ -310,6 +420,7 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
         bool consume = false;
         {
             std::unique_lock<std::mutex> lock(input_mutex_);
+            if (msg == WM_MBUTTONUP && HandleMouseShortcutLocked(VK_MBUTTON, false, 0u)) return 0;
             // When the user clicks a mounted control on an unfocused window, Windows sends
             // WM_SETFOCUS followed immediately by WM_LBUTTONDOWN/WM_LBUTTONUP before the next
             // Unity Tick() republishes hits_. Allow activation clicks against the still-mounted
@@ -448,8 +559,17 @@ long long DofusAccountsUiAdapter::HandleWindowMessage(
                 }
                 if (inside_menu_body) consume = true;
             } else if (middle_down || msg == WM_MBUTTONUP) {
-                consume = HandleMiddleButtonLocked(middle_down,
-                    hit_kind == HitKind::WidgetTab ? hit_key : core::sessions::SessionKey{});
+                // Keep middle-click to close on a tab, except while assigning a shortcut.
+                const bool capturing = IsMouseCaptureRequestedLocked();
+                if (middle_down && (capturing || hit_kind != HitKind::WidgetTab) &&
+                    HandleMouseShortcutLocked(VK_MBUTTON, true, LOWORD(wp))) {
+                    middle_down_key_ = {};
+                    consume = true;
+                } else {
+                    consume = HandleMiddleButtonLocked(middle_down,
+                        hit_kind == HitKind::WidgetTab && !capturing
+                            ? hit_key : core::sessions::SessionKey{});
+                }
             }
         }
         if (release_capture) ReleaseDragCapture();

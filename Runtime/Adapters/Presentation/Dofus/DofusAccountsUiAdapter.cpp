@@ -66,6 +66,9 @@ std::string FormatVkName(std::uint32_t vk) {
     if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return "Num" + std::to_string(vk - VK_NUMPAD0);
     if (vk >= '0' && vk <= '9') return std::string(1, static_cast<char>(vk));
     if (vk >= 'A' && vk <= 'Z') return std::string(1, static_cast<char>(vk));
+    if (vk == VK_MBUTTON) return "Souris 3";
+    if (vk == VK_XBUTTON1) return "Souris 4";
+    if (vk == VK_XBUTTON2) return "Souris 5";
     if (vk == VK_TAB) return "Tab";
     if (vk == VK_SPACE) return "Espace";
     const UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
@@ -148,6 +151,9 @@ void DofusAccountsUiAdapter::OnSessionClosed(
             [&](const HitTarget& hit) { return hit.key == key; }), mounted_layout_.hits.end());
         if (down_key_ == key || dragging_card_key_ == key) release_drag = CancelPressLocked();
         if (middle_down_key_ == key) middle_down_key_ = {};
+#ifdef _WIN32
+        RetireMouseShortcutsLocked(key);
+#endif
         if (hover_card_key_ == key) hover_card_key_ = {};
         if (hover_close_key_ == key) hover_close_key_ = {};
         if (queued_events_.select_key == key) queued_events_.select_key = {};
@@ -507,6 +513,9 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
     }
     {
         std::lock_guard<std::mutex> lock(input_mutex_);
+#ifdef _WIN32
+        ValidateMouseShortcutLocked(input);
+#endif
         events = std::move(queued_events_);
         queued_events_ = {};
     }
@@ -683,6 +692,9 @@ DofusUiFrameEvents DofusAccountsUiAdapter::Tick(const DofusUiFrameInput& input) 
     capturing_shortcut_mirror_ = input.capturing_shortcut_key.IsValid() ||
                                  input.capturing_prev_shortcut ||
                                  input.capturing_next_shortcut;
+#ifdef _WIN32
+    PublishMouseShortcutsLocked(input);
+#endif
     text_input_active_mirror_ = input.text_input_active || panel_text_focused;
     modal_covering_menu_ = covered;
     const bool menu_layout_ready = (!input.menu_open || mr.width > 10.0f) &&

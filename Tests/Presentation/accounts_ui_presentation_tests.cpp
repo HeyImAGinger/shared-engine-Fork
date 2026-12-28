@@ -310,6 +310,20 @@ void TestAccountsWidgetModelPreferencesAndPopoverClamping() {
     REQUIRE(!reloaded.PrevAccountShortcut().IsSet());
     REQUIRE(reloaded.OrderShortcut(0u) == (ShortcutChord{0x09u, true, false, true}));
 
+    const ShortcutChord wheel{0x04u, false, false, true};
+    const ShortcutChord side1{0x05u};
+    const ShortcutChord side2{0x06u, true};
+    reloaded.SetOrderShortcut(1u, wheel);
+    reloaded.SetPrevAccountShortcut(side1);
+    reloaded.SetNextAccountShortcut(side2);
+    AccountsWidgetModel mouse_reloaded(&store);
+    REQUIRE(mouse_reloaded.LoadPreferences());
+    REQUIRE(mouse_reloaded.OrderShortcut(1u) == wheel);
+    REQUIRE(mouse_reloaded.PrevAccountShortcut() == side1);
+    REQUIRE(mouse_reloaded.NextAccountShortcut() == side2);
+    mouse_reloaded.SetOrderShortcut(1u, side2);
+    REQUIRE(!mouse_reloaded.NextAccountShortcut().IsSet());
+
     // Popover placement clamps cleanly inside viewport on right and bottom edges.
     const UiRect viewport{0.0f, 0.0f, 1280.0f, 720.0f};
     const UiRect parent{0.0f, 0.0f, 1280.0f, 720.0f};

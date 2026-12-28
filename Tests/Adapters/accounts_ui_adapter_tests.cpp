@@ -119,6 +119,152 @@ struct AccountsUiAdapterProbe {
     }
 
 #ifdef _WIN32
+    static void CheckMouseShortcutCapture() {
+        DofusAccountsUiAdapter adapter;
+        WNDPROC sink = [](HWND, UINT, WPARAM, LPARAM) -> LRESULT { return 42; };
+        adapter.orig_wndproc_ = reinterpret_cast<void*>(sink);
+        adapter.input_ready_ = true;
+        adapter.capturing_shortcut_mirror_ = true;
+        const auto side = MAKEWPARAM(MK_CONTROL | MK_SHIFT, XBUTTON1);
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONDOWN, side, 0) == TRUE);
+        CHECK(adapter.queued_events_.has_key_down);
+        CHECK(adapter.queued_events_.key_down.key_code == VK_XBUTTON1);
+        CHECK(adapter.queued_events_.key_down.ctrl && adapter.queued_events_.key_down.shift);
+        adapter.queued_events_ = {};
+        adapter.capturing_shortcut_mirror_ = false;
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1), 0) == TRUE);
+        CHECK(!adapter.queued_events_.has_key_down);
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONDOWN, side, 0) == 42);
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONUP, side, 0) == 42);
+        adapter.queued_events_.next_shortcut_pill_clicked = true;
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_MBUTTONDOWN, MK_MBUTTON, 0) == 0);
+        CHECK(adapter.queued_events_.has_key_down && adapter.queued_events_.key_down.key_code == VK_MBUTTON);
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_MBUTTONUP, 0, 0) == 0);
+        CHECK(!adapter.queued_events_.close_key.IsValid());
+        adapter.queued_events_ = {};
+        adapter.capturing_shortcut_mirror_ = true;
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2), 0) == TRUE);
+        CHECK(adapter.queued_events_.has_key_down && adapter.queued_events_.key_down.key_code == VK_XBUTTON2);
+        adapter.RevokeTransientInput();
+        CHECK(adapter.HandleWindowMessage(nullptr, WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2), 0) == TRUE);
+        CHECK(!adapter.queued_events_.has_key_down);
+        CHECK(adapter.FormatShortcutText({VK_MBUTTON}) == "Souris 3");
+        CHECK(adapter.FormatShortcutText({VK_XBUTTON1, true}) == "Ctrl+Souris 4");
+        CHECK(adapter.FormatShortcutText({VK_XBUTTON2, false, true}) == "Alt+Souris 5");
+    }
+
+    static void CheckMouseShortcutRouting() {
+        DofusAccountsUiAdapter adapter;
+        WNDPROC sink = [](HWND, UINT, WPARAM, LPARAM) -> LRESULT { return 42; };
+        adapter.orig_wndproc_ = reinterpret_cast<void*>(sink);
+        adapter.input_ready_ = true;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        DofusUiFrameInput input{};
+        input.prev_shortcut = {VK_XBUTTON1, false, alt};
+        input.next_shortcut = {VK_XBUTTON2, true, alt};
+        input.slot_count = 1u;
+        input.slots[0].key = a;
+        input.slots[0].shortcut = {VK_MBUTTON, false, alt, true};
+        adapter.PublishMouseShortcutsLocked(input);
+        auto send = [&](UINT msg, WPARAM wp) {
+            return adapter.HandleWindowMessage(nullptr, msg, wp, 0);
+        };
+        const auto side1 = MAKEWPARAM(0, XBUTTON1);
+        const auto side2 = MAKEWPARAM(MK_CONTROL, XBUTTON2);
+        for (int i = 0; i < 20; ++i) {
+            CHECK(send(WM_XBUTTONDOWN, side1) == TRUE);
+            CHECK(adapter.queued_events_.key_down.key_code == VK_XBUTTON1);
+            adapter.queued_events_ = {};
+            CHECK(send(WM_XBUTTONUP, side1) == TRUE);
+            CHECK(!adapter.queued_events_.has_key_down);
+            CHECK(send(WM_XBUTTONDBLCLK, side2) == TRUE);
+            CHECK(adapter.queued_events_.key_down.key_code == VK_XBUTTON2);
+            CHECK(send(WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2)) == TRUE);
+            CHECK(send(WM_MBUTTONDOWN, MK_SHIFT) == 0);
+            CHECK(adapter.queued_events_.key_down.key_code == VK_MBUTTON);
+            CHECK(send(WM_MBUTTONUP, 0) == 0);
+            adapter.queued_events_ = {};
+        }
+        CHECK(send(WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2)) == 42);
+        CHECK(send(WM_MBUTTONDOWN, 0) == 42);
+        CHECK(send(WM_RBUTTONDOWN, 0) == 42);
+        adapter.card_drag_active_ = true;
+        CHECK(send(WM_XBUTTONDOWN, side1) == 42);
+        adapter.card_drag_active_ = false;
+        adapter.modal_covering_menu_ = true;
+        CHECK(send(WM_XBUTTONDOWN, side1) == 42);
+        adapter.modal_covering_menu_ = false;
+        CHECK(!adapter.queued_events_.has_key_down);
+        adapter.text_input_active_mirror_ = true;
+        CHECK(send(WM_XBUTTONDOWN, side1) == 42);
+        adapter.capturing_shortcut_mirror_ = true;
+        CHECK(send(WM_IME_STARTCOMPOSITION, 0) == 42);
+        CHECK(send(WM_XBUTTONDOWN, side1) == 42);
+        CHECK(send(WM_IME_ENDCOMPOSITION, 0) == 42);
+        CHECK(!adapter.queued_events_.has_key_down);
+        CHECK(send(WM_KILLFOCUS, 0) == 42);
+        CHECK(send(WM_XBUTTONDOWN, side1) == 42);
+        CHECK(!adapter.queued_events_.has_key_down);
+    }
+
+    static void CheckMouseShortcutRetirement() {
+        DofusAccountsUiAdapter adapter;
+        WNDPROC sink = [](HWND, UINT, WPARAM, LPARAM) -> LRESULT { return 42; };
+        adapter.orig_wndproc_ = reinterpret_cast<void*>(sink);
+        adapter.input_ready_ = true;
+        DofusUiFrameInput frame{};
+        frame.slot_count = 2u;
+        frame.slots[0].key = a;
+        frame.slots[1].key = b;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        frame.slots[0].shortcut = {VK_XBUTTON1, false, alt};
+        frame.slots[1].shortcut = {VK_XBUTTON2, false, alt};
+        auto send = [&](UINT msg, WORD button) {
+            return adapter.HandleWindowMessage(nullptr, msg, MAKEWPARAM(0, button), 0);
+        };
+        auto& current = frame.slots[1].key;
+        for (int cycle = 0; cycle < 20; ++cycle) {
+            adapter.PublishMouseShortcutsLocked(frame);
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON2) == TRUE);
+            CHECK(adapter.queued_events_.has_key_down);
+            const auto closed = current;
+            adapter.OnSessionClosed(closed, 0u);
+            CHECK(!adapter.queued_events_.has_key_down);
+            CHECK(send(WM_XBUTTONUP, XBUTTON2) == TRUE);
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON2) == 42);
+            CHECK(send(WM_XBUTTONUP, XBUTTON2) == 42);
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON1) == TRUE);
+            CHECK(send(WM_XBUTTONUP, XBUTTON1) == TRUE);
+            adapter.queued_events_ = {};
+            ++current.generation.value;
+            adapter.PublishMouseShortcutsLocked(frame);
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON2) == TRUE);
+            adapter.OnSessionClosed(closed, 0u);
+            adapter.ValidateMouseShortcutLocked(frame);
+            CHECK(adapter.queued_events_.has_key_down);
+            CHECK(send(WM_XBUTTONUP, XBUTTON2) == TRUE);
+            adapter.queued_events_ = {};
+
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON2) == TRUE);
+            auto reordered = frame;
+            std::swap(reordered.slots[0].key, reordered.slots[1].key);
+            adapter.ValidateMouseShortcutLocked(reordered);
+            CHECK(!adapter.queued_events_.has_key_down);
+            CHECK(send(WM_XBUTTONUP, XBUTTON2) == TRUE);
+            adapter.queued_events_ = {};
+
+            frame.capturing_shortcut_key = current;
+            adapter.capturing_shortcut_mirror_ = true;
+            adapter.PublishMouseShortcutsLocked(frame);
+            CHECK(send(WM_XBUTTONDOWN, XBUTTON1) == TRUE);
+            adapter.OnSessionClosed(current, 0u);
+            CHECK(!adapter.queued_events_.has_key_down && !adapter.capturing_shortcut_mirror_);
+            CHECK(send(WM_XBUTTONUP, XBUTTON1) == TRUE);
+            frame.capturing_shortcut_key = {};
+            ++current.generation.value;
+        }
+    }
+
     static void CheckWindowInput() {
         DofusAccountsUiAdapter adapter;
         // Call the adapter directly. No desktop window or input is created.
@@ -171,6 +317,25 @@ struct AccountsUiAdapterProbe {
                 {DofusAccountsUiAdapter::HitKind::WidgetTab, b, 2u, tab_rect},
             };
         };
+
+        // An explicit capture wins over tab close, otherwise the tab owns middle-click.
+        seed_layout();
+        adapter.input_ready_ = true;
+        adapter.root_rect_ = adapter.mounted_layout_.root_rect;
+        adapter.hits_ = adapter.mounted_layout_.hits;
+        DofusUiFrameInput input{};
+        input.next_shortcut = {VK_MBUTTON, false, (GetKeyState(VK_MENU) & 0x8000) != 0};
+        adapter.PublishMouseShortcutsLocked(input);
+        adapter.capturing_shortcut_mirror_ = true;
+        CHECK(adapter.HandleWindowMessage(desktop, WM_MBUTTONDOWN, MK_MBUTTON, tab_pos) == 0);
+        adapter.capturing_shortcut_mirror_ = false;
+        CHECK(adapter.HandleWindowMessage(desktop, WM_MBUTTONUP, 0, tab_pos) == 0);
+        CHECK(adapter.queued_events_.has_key_down && !adapter.queued_events_.close_key.IsValid());
+        adapter.queued_events_ = {};
+        CHECK(adapter.HandleWindowMessage(desktop, WM_MBUTTONDOWN, MK_MBUTTON, tab_pos) == 0);
+        CHECK(adapter.HandleWindowMessage(desktop, WM_MBUTTONUP, 0, tab_pos) == 0);
+        CHECK(!adapter.queued_events_.has_key_down && adapter.queued_events_.close_key == b);
+        adapter.queued_events_ = {};
 
         // Lose OS focus and poll the unfocused frame (simulating window sitting in background).
         seed_layout();
@@ -439,6 +604,9 @@ int main() {
     using namespace single_window::adapters::presentation::dofus;
 #ifdef _WIN32
     AccountsUiAdapterProbe::CheckWindowInput();
+    AccountsUiAdapterProbe::CheckMouseShortcutCapture();
+    AccountsUiAdapterProbe::CheckMouseShortcutRouting();
+    AccountsUiAdapterProbe::CheckMouseShortcutRetirement();
     AccountsUiAdapterProbe::CheckActivationClickAfterOsFocusLoss();
 #endif
     AccountsUiAdapterProbe::CheckPartialRebuild();

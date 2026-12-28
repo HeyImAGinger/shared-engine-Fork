@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -153,6 +154,13 @@ private:
 
     void EnsureWindowSubclassed() noexcept;
     bool HandleMiddleButtonLocked(bool pressed, core::sessions::SessionKey tab) noexcept;
+#ifdef _WIN32
+    void PublishMouseShortcutsLocked(const DofusUiFrameInput& input) noexcept;
+    bool IsMouseCaptureRequestedLocked() const noexcept;
+    void RetireMouseShortcutsLocked(core::sessions::SessionKey key) noexcept;
+    void ValidateMouseShortcutLocked(const DofusUiFrameInput& input) noexcept;
+    bool HandleMouseShortcutLocked(std::uint32_t button, bool pressed, unsigned int flags) noexcept;
+#endif
     bool CancelPressLocked() noexcept;
     void ReleaseDragCapture() noexcept;
     void CollectHitTargets();
@@ -297,6 +305,19 @@ private:
     bool menu_open_mirror_ = false;
     bool popover_open_mirror_ = false;
     bool capturing_shortcut_mirror_ = false;
+#ifdef _WIN32
+    struct MouseShortcut {
+        UiShortcutBindingView chord{};
+        core::sessions::SessionKey owner{};
+    };
+    // Two navigation bindings plus at most one shortcut per published tab.
+    std::array<MouseShortcut, std::tuple_size_v<decltype(DofusUiFrameInput::slots)> + 2u> mouse_shortcuts_{};
+    std::size_t mouse_shortcut_count_ = 0u;
+    core::sessions::SessionKey mouse_capture_owner_{};
+    core::sessions::SessionKey queued_mouse_owner_{};
+    bool queued_mouse_capture_ = false;
+    std::uint8_t consumed_mouse_buttons_ = 0u;
+#endif
     bool text_input_active_mirror_ = false;
     bool modal_covering_menu_ = false;
 
